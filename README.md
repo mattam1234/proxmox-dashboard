@@ -26,13 +26,35 @@ systemd units, creates an admin account, detects the host, and starts
 everything. It prints the URL and login when it finishes.
 
 Re-running it upgrades in place — it never touches `/etc/media-dashboard`, so
-accounts, tokens and overrides survive. That is also how you push an update:
-
-```bash
-git pull && sudo ./install.sh
-```
+accounts, tokens and overrides survive.
 
 Uninstall with `sudo ./install.sh --uninstall` (leaves your data behind).
+
+### Updating
+
+From the **App store** tab: a card at the top shows the commit you are on and
+whether the branch has moved. **Check for updates** fetches; **Update now**
+fast-forwards the checkout and reinstalls. The web service restarts at the end,
+so the page drops for a few seconds and comes back on the new code — running
+containers and services are untouched.
+
+Or from a shell, which does exactly the same thing:
+
+```bash
+cd /path/to/proxmox-dashboard && git pull && sudo ./install.sh
+```
+
+A host installed from a bundle has no checkout; the first update clones one
+into `/var/lib/media-dashboard/src`. Point it at a fork or a private mirror
+with `/etc/media-dashboard/source.json`:
+
+```json
+{"repo": "https://github.com/you/fork.git", "branch": "main"}
+```
+
+Updating **refuses to run on a checkout with uncommitted changes** rather than
+resetting them away — on the machine you develop on, that is the difference
+between an update and losing an afternoon. Commit, stash or discard first.
 
 ### Onto another host, in one command
 
@@ -70,6 +92,7 @@ no database, no container.
 | **App store** | Deploy helper scripts and Docker stacks; browse and install apt packages on the host or in any container |
 | **Files** | Browse and download from the storage this host shares into its guests |
 | **Users / User sync** | One account list, provisioned out to Jellyfin, Jellyseerr, Grafana, Immich and others |
+| **Credentials** | A small store for your own logins — add, edit, reveal, copy — grouped by category and searchable |
 | **Routing** | Read and edit Cloudflare Tunnel routes, with each route shown as the service it publishes |
 | **Terminal / Claude / Usage** | Admin tmux terminal, an assistant pane, and resource history |
 
@@ -179,6 +202,29 @@ token.
 
 Tokens live in `/etc/media-dashboard/fleet-token` and peer tokens in
 `peers.json`, both `0600` and never sent to a browser.
+
+---
+
+## Credentials
+
+The Credentials tab is an editable store at
+`/etc/media-dashboard/credentials.json` (mode 0600, admins only). Add an entry
+with a title, category, username, password, URL and notes; search across all of
+them; reveal or copy a password one at a time.
+
+**Values are stored in plain text, deliberately.** A vault you cannot read back
+does not answer "what is the Grafana admin password", and encrypting it with a
+key sitting next to it on the same disk would be theatre. The protections that
+actually hold are the ones in place: `0600` on the file, admin-only on every
+route, the list API returns the password *length* and never the value, revealing
+is a separate audited request, and values never reach the audit log, the fleet
+export, a bundle or this repository.
+
+If a host has an older free-form `/root/media-stack-credentials.txt`, it is
+still shown underneath, read-only, with a **+** on each line that opens the add
+form pre-filled from it. There is no bulk import: that file is mostly prose with
+a few credentials in it, so importing every line just fills the store with
+rubbish.
 
 ---
 

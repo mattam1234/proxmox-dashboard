@@ -91,9 +91,13 @@ CSS = """
 .fl .bars{display:grid;gap:6px}
 .fl .bar{display:grid;grid-template-columns:46px minmax(0,1fr) auto;gap:8px;
   align-items:center;font-size:11px;color:var(--muted)}
-.fl .track{height:6px;border-radius:999px;background:var(--bg);
+.fl .track{display:block;height:9px;border-radius:999px;background:var(--bg);
   border:1px solid var(--line);overflow:hidden}
-.fl .fill{height:100%;background:var(--accent)}
+/* display:block is the whole fix: .fill is a <span> inside another <span>, and
+   width/height do not apply to a non-replaced inline box - so the coloured fill
+   had zero size and every bar looked empty. .track only escaped it by being a
+   grid item, which blockifies it. */
+.fl .fill{display:block;height:100%;background:var(--accent)}
 .fl .fill.warn{background:#d97706}
 .fl .fill.bad{background:var(--bad)}
 .fl .chips{display:flex;flex-wrap:wrap;gap:5px}

@@ -47,13 +47,14 @@ import mdash_addons                                    # noqa: E402
 import mdash_packages                                  # noqa: E402
 import mdash_fleet                                     # noqa: E402
 import mdash_fleetui                                   # noqa: E402
+import mdash_creds                                     # noqa: E402
+import mdash_update                                    # noqa: E402
 
 # Listen on the internal bridge, whatever it turned out to be - never on the
 # uplink, which is DHCP and faces the LAN.
 BIND = site.bind_addr(8085)
 DOC = "/var/www/dashboard/index.html"
 AUTH_FILE = "/etc/media-dashboard/auth.json"
-CRED_FILE = "/root/media-stack-credentials.txt"
 COOKIE = "mdsession"
 SESSION_SECONDS = 12 * 3600
 
@@ -1285,7 +1286,7 @@ JOB_ACTIONS = {"update.docker", "update.apt", "update.arr", "update.host",
                "deploy.script", "deploy.compose", "catalog.refresh",
                "service.systemd", "service.docker", "service.ct",
                "tunnel.ingress", "pkg.install", "pkg.remove", "pkg.refresh",
-               "template.download"}
+               "template.download", "dashboard.check", "dashboard.update"}
 
 SOURCES_FILE = "/etc/media-dashboard/sources.json"
 
@@ -1868,6 +1869,7 @@ __NAV__
 <h1>App store</h1>
 <div class="sub" id="sub">Loading catalogue...</div>
 <div class="cap" id="cap"></div>
+__UPDATE_PANEL__
 <div class="tabs">
   <button id="t-ct" class="on" onclick="tab('ct')">LXC containers</button>
   <button id="t-vm" onclick="tab('vm')">Virtual machines</button>
@@ -3607,55 +3609,6 @@ class Handler(BaseHTTPRequestHandler):
                 "__SCTL__", json.dumps(ctl).replace("</", "<\\/"))
         return self.send_body(page + DOWNLOAD_JS + extra)
 
-    def page_credentials(self):
-        try:
-            with open(CRED_FILE) as f:
-                raw = f.read()
-        except Exception:
-            return self.send_body("<h1>credentials file unreadable</h1>", 500)
-
-        blocks, title, rows = [], None, []
-
-        def flush():
-            if title is None and not rows:
-                return
-            blocks.append((title or "General", list(rows)))
-
-        for line in raw.splitlines():
-            st = line.strip()
-            if st.startswith("===") and st.endswith("==="):
-                flush(); rows = []
-                title = st.strip("= ").strip()
-            elif st and not st.startswith("#"):
-                rows.append(st)
-        flush()
-
-        p = [f"<!doctype html><meta charset='utf-8'><title>Credentials</title>",
-             '<meta name="viewport" content="width=device-width,initial-scale=1">',
-             f"<style>{CSS}</style>",
-             nav("/credentials", self.current_user(), self.is_admin()),
-             "<h1>Credentials</h1>",
-             '<div class="sub">read live from /root/media-stack-credentials.txt '
-             '&middot; never written into the static dashboard file</div>',
-             '<div class="warnbox">These are full administrative credentials for the '
-             'hypervisor and every container. Anyone who gets past this single login '
-             'gets all of them. Put a Cloudflare Access policy in front of this host.</div>']
-        for t, lines in blocks:
-            if not lines:
-                continue
-            p.append(f'<div class="sec">{html.escape(t)}</div>')
-            # No header row to label cells from, so on phones these just wrap.
-            p.append('<div class="tablewrap"><table class="wrapcells">')
-            for ln in lines:
-                cells = [c for c in ln.split("  ") if c.strip()]
-                if len(cells) >= 2:
-                    p.append("<tr>" + "".join(
-                        f'<td class="ver">{html.escape(c.strip())}</td>' for c in cells) + "</tr>")
-                else:
-                    p.append(f'<tr><td colspan="4">{html.escape(ln)}</td></tr>')
-            p.append("</table></div>")
-        return self.send_body("\n".join(p))
-
     def page_users(self, msg=""):
         auth = load_auth()
         users = auth.get("users") or {}
@@ -3781,6 +3734,10 @@ class Handler(BaseHTTPRequestHandler):
         # copy of the app store's plumbing.
         page = page.replace("__PKG_PANEL__", mdash_packages.PANEL)
         page = page.replace("__ADDON_PANEL__", mdash_addons.PANEL)
+        # Whether the dashboard itself is current belongs above the tabs, not
+        # inside one - it is admin-only, like every write on this page.
+        page = page.replace("__UPDATE_PANEL__",
+                            mdash_update.PANEL if self.is_admin() else "")
         return self.send_body(page)
 
     def page_catalog(self):
@@ -3863,13 +3820,18 @@ class Handler(BaseHTTPRequestHandler):
         # peer list is filtered to admins inside.
         if mdash_fleetui.handle_get(self, path, qs):
             return
+        # /credentials and /api/credentials. Admin-only, checked inside.
+        if mdash_creds.handle_get(self, path, qs):
+            return
+        if path == "/api/dashboard/version":
+            if not self.is_admin():
+                return self.send_body('{"error":"admins only"}', 403,
+                                      "application/json")
+            return self.send_body(json.dumps(mdash_update.state()), 200,
+                                  "application/json")
 
         if path in ("/", "/index.html"):
             return self.page_status()
-        if path == "/credentials":
-            if not self.is_admin():
-                return self.send_body("<h1>403</h1><p>Admins only.</p>", 403)
-            return self.page_credentials()
         if path == "/files":
             return self.page_files(qs)
         if path == "/catalog":
@@ -4113,6 +4075,26 @@ class Handler(BaseHTTPRequestHandler):
         # /api/fleet/*. Checks admin itself.
         if mdash_fleetui.handle_post(self, p):
             return
+        # /api/credentials/*. Checks admin itself.
+        if mdash_creds.handle_post(self, p):
+            return
+        if p in ("/api/dashboard/check", "/api/dashboard/update"):
+            if not self.is_admin():
+                return self.send_body('{"error":"admins only"}', 403,
+                                      "application/json")
+            action = ("dashboard.check" if p.endswith("check")
+                      else "dashboard.update")
+            # No parameters: the runner resolves the checkout, repo and branch
+            # itself, so a client cannot point this at an arbitrary repository.
+            jid = enqueue(action, {}, self.current_user())
+            audit(self.current_user(), f"DASHBOARD {action} job={jid}")
+            return self.send_body(
+                json.dumps({"job": jid,
+                            "message": ("checking for updates"
+                                        if action.endswith("check")
+                                        else "updating - this page will drop "
+                                             "briefly when the service restarts")}),
+                200, "application/json")
         # /api/packages. Checks session and admin itself.
         if mdash_packages.handle_post(self, p):
             return

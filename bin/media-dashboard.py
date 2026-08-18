@@ -1090,7 +1090,11 @@ color:#fff;font-weight:600;cursor:pointer;font-size:14px}
 .todo .tcheck{width:40px}
 .todo .tcheck input{width:20px;height:20px}
 .todo .tdel a{min-width:36px;min-height:36px;line-height:36px}}
-.mid{display:grid;grid-template-columns:minmax(0,3fr) minmax(0,2fr);
+/* 7/3, not 3/2. The services table needs ~740px once its link columns wrap,
+   and a 3fr share of a 1280px laptop is only ~730 - it overflowed by a hair and
+   grew an inner scrollbar. A to-do list does not need 40% of the page; at 7/3
+   the tables fit from the 1150px breakpoint upwards. */
+.mid{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,3fr);
 gap:var(--gap);align-items:stretch;margin-top:20px}
 /* Both columns take the height of the taller one, and the three tables are
    distributed down that height instead of bunching at the top. */
@@ -1109,7 +1113,18 @@ table.fill{width:100%;table-layout:auto}
 table.fill th,table.fill td{width:1%;white-space:nowrap}
 table.fill th:first-child,table.fill td:first-child{width:auto;white-space:normal}
 /* Services also lets the public-hostname column breathe. */
-table.fill2 th:last-child,table.fill2 td:last-child{width:auto}}
+table.fill2 th:last-child,table.fill2 td:last-child{width:auto}
+/* The services table wants ~830px of nowrap columns but the 3fr band gives it
+   about 730px at a 1280px viewport, so it grew an inner horizontal scrollbar
+   instead of fitting. The two link columns hold URLs and hostnames - by far
+   the widest text - so they wrap; version, status and container stay nowrap so
+   the thing still reads as a table. */
+table.fill2 th:nth-child(5),table.fill2 td:nth-child(5),
+table.fill2 th:last-child,table.fill2 td:last-child{
+white-space:normal;overflow-wrap:anywhere}
+/* Same for the two client-rendered panels, whose first column is free text. */
+#downloads table td:first-child,#filebrowser table td:first-child{
+white-space:normal;overflow-wrap:anywhere}}
 .sec2{margin:22px 0 10px;font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
 .carousel{position:relative}
 .ptrack{display:flex;gap:14px;overflow-x:auto;scroll-behavior:smooth;

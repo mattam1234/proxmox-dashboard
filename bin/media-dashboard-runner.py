@@ -348,6 +348,85 @@ def act_update_host(p):
     ]
 
 
+# ---- updating the dashboard itself
+#
+# The only update whose last step restarts the process running it. install.sh
+# handles that: it restarts the web service inline and the runner detached a
+# couple of seconds later, so the job finishes before this process is replaced.
+
+def _src():
+    import sys as _sys
+    _sys.path.insert(0, "/usr/local/lib/mdash")
+    import mdash_update
+    return mdash_update
+
+
+def _src_paths():
+    """(checkout path, repo url, branch) for the dashboard's own source."""
+    u = _src()
+    c = u.config()
+    return c["path"], c["repo"], c["branch"]
+
+
+def _clone_or_fetch_steps(path, repo, branch):
+    """Steps that leave `path` a checkout of `branch`, fetched.
+
+    Written as one shell step rather than several so the clone-or-fetch choice
+    is made at run time on the host, not here from stale state.
+    """
+    # An existing checkout is fetched as-is rather than having its origin
+    # rewritten first: set-url writes .git/config on every run, which is both
+    # pointless churn and the thing that fails first when the checkout is not
+    # writable. Cloning sets the origin anyway.
+    return [(
+        "fetch source",
+        f"if [ -d {sh(path)}/.git ]; then "
+        f"  git -C {sh(path)} fetch --prune origin {sh(branch)}; "
+        f"else "
+        f"  mkdir -p \"$(dirname {sh(path)})\" && "
+        f"  git clone --branch {sh(branch)} {sh(repo)} {sh(path)}; "
+        f"fi"
+    )]
+
+
+def act_dashboard_check(p):
+    """Fetch and record how far behind we are. Changes no installed file."""
+    path, repo, branch = _src_paths()
+    if not shutil.which("git"):
+        raise ValueError("git is not installed on this host")
+    return _clone_or_fetch_steps(path, repo, branch) + [
+        ("compare",
+         f"git -C {sh(path)} rev-list --left-right --count HEAD...origin/{sh(branch)}"),
+    ("record", "python3 -c \"import sys; sys.path.insert(0,'/usr/local/lib/mdash'); import mdash_update; mdash_update.record_check()\""),
+    ]
+
+
+def act_dashboard_update(p):
+    """Fast-forward the checkout and reinstall from it.
+
+    --ff-only on purpose. A host whose working copy has local edits (this is
+    the machine the thing is developed on, after all) should stop and say so
+    rather than have them silently reset away.
+    """
+    path, repo, branch = _src_paths()
+    if not shutil.which("git"):
+        raise ValueError("git is not installed on this host")
+    steps = _clone_or_fetch_steps(path, repo, branch)
+    steps += [
+        ("check for local edits",
+         f"if [ -n \"$(git -C {sh(path)} status --porcelain)\" ]; then "
+         f"  echo 'the checkout at {path} has uncommitted changes;' "
+         f"       'commit, stash or discard them first' >&2; exit 1; "
+         f"fi"),
+        ("fast-forward",
+         f"git -C {sh(path)} merge --ff-only origin/{sh(branch)}"),
+        ("record", "python3 -c \"import sys; sys.path.insert(0,'/usr/local/lib/mdash'); import mdash_update; mdash_update.record_check()\""),
+        ("install",
+         f"cd {sh(path)} && ./install.sh < /dev/null"),
+    ]
+    return steps
+
+
 def free_resources():
     """What the host can actually still hand out, for deploy preflight."""
     mem = run("free -m | awk '/^Mem:/{print $7}'", timeout=15)
@@ -1070,6 +1149,8 @@ ACTIONS = {
     "update.apt":     act_update_apt,
     "update.arr":     act_update_arr,
     "update.host":    act_update_host,
+    "dashboard.check":  act_dashboard_check,
+    "dashboard.update": act_dashboard_update,
     "deploy.script":  act_deploy_script,
     "deploy.compose": act_deploy_compose,
 }
