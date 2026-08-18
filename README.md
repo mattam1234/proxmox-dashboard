@@ -16,7 +16,7 @@ any Proxmox box.
 On any Proxmox VE host:
 
 ```bash
-git clone https://github.com/YOU/proxmox-dashboard.git
+git clone https://github.com/mattam1234/proxmox-dashboard.git
 cd proxmox-dashboard
 sudo ./install.sh
 ```
