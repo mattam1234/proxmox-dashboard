@@ -85,8 +85,13 @@ def is_repo(path):
 def config():
     """Repo, branch and checkout path - configured, else discovered."""
     c = _read(CONF_FILE)
-    path = c.get("path") or ""
-    if not is_repo(path):
+    # An explicitly configured path wins even when nothing is checked out there
+    # yet - that is precisely the "clone it here" case, and silently falling
+    # back to a discovered checkout would ignore the admin and update the wrong
+    # tree. Discovery only applies when nothing is configured.
+    path = (c.get("path") or "").strip()
+    configured = bool(path)
+    if not configured:
         path = next((p for p in CANDIDATES if is_repo(p)), "")
     repo = c.get("repo") or ""
     if not repo and path:
@@ -94,10 +99,13 @@ def config():
     branch = c.get("branch") or ""
     if not branch and path:
         branch = _run("git rev-parse --abbrev-ref HEAD", cwd=path) or ""
+    resolved = path or MANAGED_SRC
     return {"repo": repo or DEFAULT_REPO,
             "branch": branch if branch and branch != "HEAD" else DEFAULT_BRANCH,
-            "path": path or MANAGED_SRC,
-            "have_checkout": bool(path)}
+            "path": resolved,
+            # Whether there is actually a checkout there, not merely whether we
+            # have a path in mind - the UI uses this to say "no checkout yet".
+            "have_checkout": is_repo(resolved)}
 
 
 def save_config(repo=None, branch=None, path=None):
