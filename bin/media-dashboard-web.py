@@ -1695,7 +1695,6 @@ function stick(){
 """
 
 ICON_DIR = "/var/lib/media-dashboard/icons"
-ICON_CDN = "https://cdn.jsdelivr.net/gh/selfhst/icons/svg"
 
 
 def icon_bytes(slug):
@@ -1730,7 +1729,7 @@ def _icon_fetch(name):
     try:
         os.makedirs(ICON_DIR, exist_ok=True)
         r = subprocess.run(["curl", "-sfL", "--max-time", "15",
-                            f"{ICON_CDN}/{name}.svg"],
+                            f"{mdash_settings.get('icon_cdn')}/{name}.svg"],
                            capture_output=True, timeout=20)
         body = r.stdout or b""
         # Guard against caching an error page as though it were artwork.
@@ -1745,6 +1744,48 @@ def _icon_fetch(name):
         return None
 
 
+# Upstream names a few projects differently from the process that runs them,
+# and no amount of trimming bridges that - the mapping has to be stated.
+ICON_ALIASES = {"postgres": "postgresql", "psql": "postgresql",
+                "mongo": "mongodb", "mysqld": "mysql", "httpd": "apache"}
+
+
+def _icon_candidates(n):
+    """Icon names to try for a discovered service, most specific first.
+
+    A discovered service is named after whatever was found listening, so the
+    name arrives carrying a version ("Pgadmin4"), a role word ("Cronicle
+    Server") or a compose suffix - none of which the icon set uses. Trying a
+    few progressively plainer forms resolves most of them. Derived forms must
+    be at least four characters so a name like "Car-Scanner-Web" cannot decay
+    into "car" and pull down some unrelated project's logo; the name as given
+    is always tried in full, however short it is.
+    """
+    # Built-ins first, then whatever the settings page added - so an operator
+    # can teach it a new name without editing this table.
+    aliases = dict(ICON_ALIASES, **mdash_settings.get("icon_aliases"))
+    seen, out = set(), []
+
+    def add(cand, minlen=4):
+        if cand and len(cand) >= minlen and cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+
+    add(n, 1)
+    add(n.replace("-", ""), 1)
+    add(aliases.get(n), 1)
+    bare = re.sub(r"-?\d+$", "", n)              # pgadmin4 -> pgadmin
+    add(bare)
+    add(aliases.get(bare))
+    parts = n.split("-")
+    for i in range(len(parts) - 1, 0, -1):       # cronicle-server -> cronicle
+        stem = "-".join(parts[:i])
+        add(stem)
+        add(aliases.get(stem))
+    add(n + "-home", 1)
+    return out
+
+
 def svc_icon_bytes(name):
     """Icon for a service the hand-drawn sprite does not cover.
 
@@ -1753,6 +1794,13 @@ def svc_icon_bytes(name):
     and then checked against the indexed icon set before anything is fetched,
     so this can only ever resolve to an icon that was already known to exist.
     """
+    # An icon pinned on the settings page is a deliberate answer to "we call
+    # it this, the icon set calls it that", so it is tried before any guess.
+    pinned = mdash_settings.get("service_icons").get((name or "").strip().lower())
+    if pinned:
+        body = _icon_fetch(pinned)
+        if body:
+            return body
     n = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
     if not n or len(n) > 64:
         return None
@@ -1761,7 +1809,7 @@ def svc_icon_bytes(name):
             have = set(json.load(f).get("icons", []))
     except Exception:
         return None
-    for cand in (n, n.replace("-", ""), n + "-home"):
+    for cand in _icon_candidates(n):
         if cand in have:
             return _icon_fetch(cand)
     return None
