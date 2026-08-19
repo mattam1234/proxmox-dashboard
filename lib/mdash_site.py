@@ -27,6 +27,7 @@ Deploying to a different Proxmox host therefore means copying the files and
 starting the timer. No editing.
 """
 
+import glob
 import json
 import os
 import re
@@ -39,6 +40,20 @@ CACHE_FILE = "/var/lib/media-dashboard/site.json"     # detected facts
 # Ports that are infrastructure rather than a service worth drawing, and
 # backing stores that are part of a stack rather than a service of their own.
 IGNORE_PORTS = {22, 25, 53, 111, 323, 631, 5355}
+
+
+def _ignored_ports():
+    """Ports the scan skips - the shipped set unless settings override it.
+
+    Imported lazily and tolerantly: the collector runs from cron on hosts where
+    the web service may not be installed, and a missing settings module must
+    mean "use the defaults", not a failed collection.
+    """
+    try:
+        import mdash_settings
+        return set(mdash_settings.get("ignore_ports"))
+    except Exception:
+        return IGNORE_PORTS
 SIDECAR_IMAGES = ("mariadb", "mysql", "postgres", "redis", "valkey", "memcached",
                   "rabbitmq", "mongo", "elasticsearch", "meilisearch", "traefik")
 
@@ -465,6 +480,208 @@ def _guest_ip(g):
     return ""
 
 
+def _mounts_table():
+    """Every mounted filesystem here: target -> source, fstype, size, used, avail."""
+    out = {}
+    for line in run("findmnt -rno TARGET,SOURCE,FSTYPE,SIZE,USED,AVAIL",
+                    timeout=10).splitlines():
+        f = line.split(None, 5)
+        if len(f) == 6:
+            out[f[0]] = {"target": f[0], "source": f[1], "fstype": f[2],
+                         "size": f[3], "used": f[4], "avail": f[5]}
+    return out
+
+
+def _pool_branches(target, table):
+    """The filesystems a union mount is made of.
+
+    mergerfs abbreviates its branch list in the mount source ("1:2:3:4:5:6"),
+    so the members cannot be read back off the mount itself. fstab still holds
+    the spec that created it - a glob or a colon-separated list - and that is
+    what is expanded here. Failing that, fall back to the real filesystems
+    mounted alongside the pool, which is the shape every union pool has.
+    """
+    spec = ""
+    try:
+        with open("/etc/fstab") as f:
+            for line in f:
+                fields = line.split()
+                if (len(fields) >= 3 and fields[1] == target
+                        and "mergerfs" in fields[2]):
+                    spec = fields[0]
+                    break
+    except OSError:
+        pass
+    picked = []
+    if spec:
+        for part in spec.split(":"):
+            picked.extend(sorted(glob.glob(part)) if "*" in part or "?" in part
+                          else [part])
+    if not picked:
+        parent = os.path.dirname(target.rstrip("/"))
+        picked = [t for t in table
+                  if t != target and os.path.dirname(t.rstrip("/")) == parent]
+    # Only paths that really are separate filesystems - a branch directory that
+    # never got its disk mounted would otherwise be drawn as though it had one.
+    return [table[t] for t in sorted(set(picked)) if t in table]
+
+
+def _pools(table):
+    """Union filesystems (mergerfs and friends) with the disks behind them."""
+    pools = []
+    for t, m in sorted(table.items()):
+        if "mergerfs" not in m["fstype"] and not m["fstype"].startswith("fuse.union"):
+            continue
+        pools.append(dict(m, kind="pool", branches=_pool_branches(t, table)))
+    return pools
+
+
+def _exports():
+    """NFS exports this host publishes: path -> the networks allowed to mount it.
+
+    Read from the running server rather than /etc/exports, so an export that
+    was edited but never re-exported is not drawn as though it were live.
+    """
+    out = {}
+    cur = ""
+    for line in run("exportfs -v", timeout=10).splitlines():
+        if line[:1] not in (" ", "\t") and line.strip():
+            parts = line.split()
+            cur = parts[0]
+            rest = parts[1] if len(parts) > 1 else ""
+        else:
+            rest = line.strip()
+        if not cur:
+            continue
+        who = rest.split("(")[0].strip()
+        if who:
+            out.setdefault(cur, [])
+            if who not in out[cur]:
+                out[cur].append(who)
+        else:
+            out.setdefault(cur, [])
+    return out
+
+
+def _nfs_clients():
+    """Addresses with a live NFS connection to this host.
+
+    The export list says who *may* mount; this says who actually has. Drawn
+    as an edge only when something is really attached, which is the difference
+    between a diagram of the config and a diagram of the system.
+    """
+    ips = []
+    for line in run("ss -Htn state established '( sport = :2049 )'",
+                    timeout=10).splitlines():
+        f = line.split()
+        if len(f) >= 4:
+            peer = f[3].rsplit(":", 1)[0].strip("[]")
+            if peer and peer not in ips:
+                ips.append(peer)
+    return sorted(ips)
+
+
+def _http_probe(url, timeout=6):
+    """(http code, page title) for an origin. ("", "") when nothing answers.
+
+    One request, because this runs once per published route on every collection
+    and a second round trip per origin would show up in the run time.
+    """
+    try:
+        r = subprocess.run(["curl", "-sL", "--max-time", str(timeout),
+                            "-w", "\n%{http_code}", url],
+                           capture_output=True, text=True, timeout=timeout + 4)
+    except Exception:
+        return "", ""
+    if r.returncode != 0:
+        return "", ""
+    body, _, code = r.stdout.rpartition("\n")
+    m = re.search(r"<title[^>]*>([^<]{1,120})</title>", body, re.I)
+    return code.strip(), (m.group(1).strip() if m else "")
+
+
+def _identify_text(text):
+    """Canonical app name named in a page title or hostname, or None.
+
+    The same vocabulary the process and image matching uses, applied to what a
+    service calls itself in the browser. Longest token first, and nothing
+    shorter than four characters, so "Login - Radarr" resolves to Radarr and a
+    three-letter fragment cannot claim a whole application.
+    """
+    low = (text or "").lower()
+    if not low:
+        return None
+    idx = _match_index()
+    toks = list(idx["image"]) + list(idx["unit"].items()) + list(idx["proc"].items())
+    toks += [(n.lower(), n) for n in APPS]
+    for tok, name in sorted(set(toks), key=lambda t: -len(t[0])):
+        if len(tok) >= 4 and tok in low:
+            return name
+    return None
+
+
+def _tunnel_services(existing, tunnel):
+    """Published services the guest scan cannot reach.
+
+    The scan can only enter LXC guests. Anything running in a VM - or on
+    another machine entirely - is invisible to it however plainly it is
+    running, which is why a host that keeps its media stack in a VM sees an
+    empty catalogue and an empty download list.
+
+    The tunnel's ingress list is the one place this host already records those:
+    every published route names a hostname and the origin behind it, curated by
+    whoever published it. Each origin is probed, and only what actually answers
+    is reported. The name comes from what answered - its page title - and falls
+    back to the hostname the route was given, which is a declaration rather
+    than a guess. Nothing is inferred from the port number.
+    """
+    base = (tunnel or {}).get("connector") or ""
+    if not base:
+        return []
+    try:
+        rules = (json.loads(run(f"curl -sf --max-time 5 {base}/config",
+                                timeout=8)).get("config") or {}).get("ingress") or []
+    except Exception:
+        return []
+    if not rules:
+        return []
+
+    mine = {host_ip(), uplink_ip(), "localhost", "127.0.0.1", "::1", ""}
+    seen = {(s.get("ip"), s.get("port")) for s in existing}
+    out = []
+    for rule in rules:
+        m = re.match(r"^(https?)://([^/:]+)(?::(\d+))?",
+                     str(rule.get("service") or ""))
+        if not m:
+            continue                     # http_status:404, tcp:// and the like
+        scheme, ip, port = m.group(1), m.group(2), m.group(3)
+        port = int(port) if port else (443 if scheme == "https" else 80)
+        if ip in mine or (ip, port) in seen:
+            continue
+        seen.add((ip, port))
+        code, title = _http_probe(f"{scheme}://{ip}:{port}/")
+        if not code:
+            continue                     # a route to something that is not up
+        hostname = str(rule.get("hostname") or "")
+        first = hostname.split(".")[0]
+        by_title = _identify_text(title)
+        name = by_title or _identify_text(first)
+        # For something the app table has never heard of, the route's own name
+        # is the better label: it is short, stable, and what its owner calls
+        # it. A page title is marketing copy and can be a paragraph long.
+        label = name or first or title or f"{ip}:{port}"
+        if not name and label.islower():
+            label = label.replace("-", " ").title()
+        out.append({"name": label[:48], "cid": None, "ct": "", "ip": ip,
+                    "port": port, "manage": "unknown", "known": name in APPS,
+                    "discovered": not name, "remote": True,
+                    "scheme": scheme, "host": hostname,
+                    "title": title,
+                    "found_by": "page title" if by_title else
+                                ("app table" if name else "tunnel route name")})
+    return out
+
+
 def _storage(guests):
     """Shared and bulk storage, from what is actually bind-mounted into guests.
 
@@ -511,7 +728,27 @@ def _storage(guests):
         if len(users) > best:
             shared, best = path, len(users)
 
-    return {"shared": shared, "bulk_roots": sorted(bulk_roots), "mounts": mounts}
+    # Bind mounts are only one way to share storage. This host pools disks with
+    # mergerfs and hands the result to its VMs over NFS, and none of that shows
+    # up in a pct config - so it is probed separately rather than inferred.
+    table = _mounts_table()
+    pools = _pools(table)
+
+    # A host that shares storage over the network rather than bind-mounting it
+    # into containers still has the same two things - one shared tree, and the
+    # bulk disks underneath it. Only the way to find them differs, so they are
+    # filled in from the pool when no bind mount gave them away. Everything
+    # downstream - the graph, the file browser - then works unchanged.
+    if not shared and pools:
+        shared = pools[0]["target"]
+    if not bulk_roots and pools:
+        parents = {os.path.dirname(b["target"].rstrip("/"))
+                   for pl in pools for b in pl["branches"]}
+        bulk_roots = [x for x in parents if x and x != "/"]
+
+    return {"shared": shared, "bulk_roots": sorted(bulk_roots), "mounts": mounts,
+            "pools": pools, "exports": _exports(),
+            "nfs_clients": _nfs_clients()}
 
 
 def _docker_inventory(cid):
@@ -536,7 +773,7 @@ def _docker_inventory(cid):
 
 
 def _units(cid):
-    """Running systemd service unit names in one CT."""
+    """Running service names in one CT, whatever init it uses."""
     out = run(f"pct exec {cid} -- systemctl list-units --type=service "
               f"--state=running --no-legend --no-pager", timeout=15)
     names = []
@@ -544,19 +781,37 @@ def _units(cid):
         p = line.split()
         if p and p[0].endswith(".service"):
             names.append(p[0][:-len(".service")])
+    if names:
+        return names
+    # An Alpine guest has no systemctl at all, so the probe above comes back
+    # empty and the container reads as running nothing. OpenRC lists the same
+    # facts in its own format - "name [ started ... ]" - with a leading "*"
+    # line for its own progress chatter.
+    for line in run(f"pct exec {cid} -- rc-status -s", timeout=15).splitlines():
+        p = line.split()
+        if p and p[0] != "*" and "started" in p[1:]:
+            names.append(p[0])
     return names
 
 
 def _listening(cid):
     """port -> process name for every externally reachable listener in one CT."""
     out = run(f"pct exec {cid} -- ss -lntpH", timeout=15)
+    if not out:
+        # A guest with no ss of its own - Alpine, or any minimal image - can
+        # still be read from here: enter only its network namespace and use our
+        # ss. Process names still resolve, because the container's processes
+        # live in this host's pid namespace either way.
+        pid = run(f"lxc-info -n {cid} -p -H", timeout=10)
+        if pid.isdigit():
+            out = run(f"nsenter -t {pid} -n ss -lntpH", timeout=15)
     found = {}
     for line in out.splitlines():
         m = re.match(r"\s*\S+\s+\S+\s+\S+\s+(\S+):(\d+)\s", line)
         if not m:
             continue
         addr, port = m.group(1), int(m.group(2))
-        if addr in ("127.0.0.1", "[::1]") or port in IGNORE_PORTS:
+        if addr in ("127.0.0.1", "[::1]") or port in _ignored_ports():
             continue
         pm = re.search(r'users:\(\("([^"]+)"', line)
         found.setdefault(port, (pm.group(1) if pm else ""))
@@ -572,22 +827,41 @@ def _tunnel(services, guests):
     gets an empty dict and the routing tab says so.
     """
     cf = next((s for s in services if s["name"] == "cloudflared"), None)
-    if not cf:
-        return {}
-    cid = cf["cid"]
-    cmd = run(f"pct exec {cid} -- bash -c "
-              f"\"tr '\\0' ' ' < /proc/$(pgrep -f 'cloudflared.*tunnel' "
-              f"| head -1)/cmdline 2>/dev/null\"", timeout=12)
+    listen = ""
+    if cf:
+        cid, base_ip = cf["cid"], cf["ip"]
+        cmd = run(f"pct exec {cid} -- bash -c "
+                  f"\"tr '\\0' ' ' < /proc/$(pgrep -f 'cloudflared.*tunnel' "
+                  f"| head -1)/cmdline 2>/dev/null\"", timeout=12)
+    else:
+        # The connector does not have to live in a container. On plenty of
+        # hosts - this one included - it is a systemd unit right here, and the
+        # guest scan will never see it however hard it looks. Read this host's
+        # own process table before concluding there is no tunnel at all.
+        pid = run("pgrep -f 'cloudflared.*tunnel' | head -1", timeout=8).strip()
+        if not pid.isdigit():
+            return {}
+        cid, base_ip = None, "127.0.0.1"
+        cmd = run(f"tr '\\0' ' ' < /proc/{pid}/cmdline 2>/dev/null", timeout=8)
+        # Where it actually listens beats assuming the default port.
+        listen = run(f"ss -lntpH 2>/dev/null | grep -F 'pid={pid},' | head -1",
+                     timeout=8)
+
     m = re.search(r"--metrics[= ]([0-9.]+:\d+|\S+:\d+)", cmd)
     metrics = m.group(1) if m else ""
+    if not metrics and listen:
+        m = re.search(r"\s(\S+):(\d+)\s", listen)
+        if m:
+            metrics = f"{m.group(1)}:{m.group(2)}"
     # A metrics listener bound to 0.0.0.0 or localhost is still reachable at the
-    # container's own address, which is what the dashboard has to use.
+    # container's own address, which is what the dashboard has to use. For a
+    # connector on this host, localhost is already the right answer.
     if metrics:
         h, _, port = metrics.rpartition(":")
-        if h in ("", "0.0.0.0", "127.0.0.1", "localhost", "[::]"):
-            metrics = f"{cf['ip']}:{port}"
-    elif cf["ip"]:
-        metrics = f"{cf['ip']}:20241"       # cloudflared's own default
+        if h in ("", "0.0.0.0", "[::]") or (h in ("127.0.0.1", "localhost") and cf):
+            metrics = f"{base_ip}:{port}"
+    elif base_ip:
+        metrics = f"{base_ip}:20241"       # cloudflared's own default
 
     tid = ""
     m = re.search(r"run\s+(?:--token\s+\S+\s+)?([0-9a-f-]{36})", cmd)
@@ -615,7 +889,7 @@ def _tunnel(services, guests):
         if len(common) >= 2:
             zone = ".".join(common)
 
-    return {"cid": cid, "ip": cf["ip"], "connector": f"http://{metrics}" if metrics else "",
+    return {"cid": cid, "ip": base_ip, "connector": f"http://{metrics}" if metrics else "",
             "zone": zone, "tunnel_id": tid, "hostnames": hosts}
 
 
@@ -727,13 +1001,19 @@ def _detect_services(guests):
                         "manage": "unknown", "proc": proc,
                         "known": bool(name), "discovered": True})
 
-    for s in out:
+    _decorate_services(out)
+    return out
+
+
+def _decorate_services(services):
+    """Fill in the portable knowledge: icon, role, and where to reach it."""
+    for s in services:
         meta = APPS.get(s["name"], {})
         s["icon"] = meta.get("icon", "generic")
         s["role"] = meta.get("role", "")
         ui = meta.get("ui", True) and s.get("ip") and s.get("port")
-        s["url"] = f"http://{s['ip']}:{s['port']}" if ui else ""
-    return out
+        s["url"] = (f"{s.get('scheme') or 'http'}://{s['ip']}:{s['port']}"
+                    if ui else "")
 
 
 def detect():
@@ -741,6 +1021,10 @@ def detect():
     guests = _guests()
     services = _detect_services(guests)
     tunnel = _tunnel(services, guests)
+    # Only now is the connector known, and only it can say what is published
+    # from the guests this host cannot enter.
+    services.extend(_tunnel_services(services, tunnel))
+    _decorate_services(services)
     hosts = _public_hosts(tunnel, services)
     for s in services:
         s["host"] = hosts.get(s["name"], "")
