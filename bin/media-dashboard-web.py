@@ -2752,9 +2752,16 @@ function layout(d){
     }
     var first=0;
     while(first<list.length&&!list[first].adj.length)first++;
-    for(j=first-1;j>=0;j--){          // and the same for a run at the very top
-      var hi=list[j+1].y-list[j].h-GAP;
-      if(list[j].y<hi)list[j].y=hi;
+    // A whole column can be link-less - a set of spare disks nothing mounts.
+    // There is then no anchored item for the top run to settle against, and the
+    // pass above has already closed its gaps, so skip it. Walking back from
+    // past the end of the list finds undefined and threw out of layout(),
+    // which left the page with no graph at all.
+    if(first<list.length){
+      for(j=first-1;j>=0;j--){        // and the same for a run at the very top
+        var hi=list[j+1].y-list[j].h-GAP;
+        if(list[j].y<hi)list[j].y=hi;
+      }
     }
   });
 
