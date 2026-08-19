@@ -47,6 +47,7 @@ import mdash_addons                                    # noqa: E402
 import mdash_packages                                  # noqa: E402
 import mdash_fleet                                     # noqa: E402
 import mdash_fleetui                                   # noqa: E402
+import mdash_settings                                  # noqa: E402
 
 # Listen on the internal bridge, whatever it turned out to be - never on the
 # uplink, which is DHCP and faces the LAN.
@@ -107,7 +108,6 @@ def ensure_cred_file():
     except OSError:
         return False
 COOKIE = "mdsession"
-SESSION_SECONDS = 12 * 3600
 
 JELLYFIN_KEY_FILE = "/root/.jellyfin-key"
 
@@ -144,8 +144,6 @@ try:
 except Exception:
     pass
 
-_LOCK_AFTER = 5
-_LOCK_SECONDS = 300
 
 
 # ------------------------------------------------------------------ auth
@@ -189,7 +187,7 @@ def verify_user(auth, username, password):
 
 
 def make_session(auth, username):
-    exp = str(int(time.time()) + SESSION_SECONDS)
+    exp = str(int(time.time()) + mdash_settings.get('session_hours') * 3600)
     payload = f"{exp}:{username}"
     sig = hmac.new(auth["secret"].encode(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{exp}.{username}.{sig}"
@@ -457,7 +455,6 @@ def trash_dir_for(path):
 
 
 THUMB_DIR = "/var/lib/media-dashboard/thumbs"
-THUMB_PX = 96
 THUMB_SRC_MAX = 80 * 1024 * 1024   # skip absurdly large sources
 
 
@@ -515,11 +512,12 @@ def thumb_for(path):
     try:
         with Image.open(src) as im:
             try:
-                im.draft("RGB", (THUMB_PX * 2, THUMB_PX * 2))
+                px = mdash_settings.get("thumb_px")
+                im.draft("RGB", (px * 2, px * 2))
             except Exception:
                 pass
             im = im.convert("RGB")
-            im.thumbnail((THUMB_PX, THUMB_PX), Image.LANCZOS)
+            im.thumbnail((px, px), Image.LANCZOS)
             buf = io.BytesIO()
             im.save(buf, "JPEG", quality=78, optimize=True)
             data = buf.getvalue()
@@ -3328,6 +3326,8 @@ def nav(active, user=None, admin=False):
         out += a("/usage", "Usage")
     if admin:
         out += a("/tunnel", "Routing")
+    if admin:
+        out += a("/settings", "Settings")
     out += '<span class="sp"></span>'
     if user:
         # .nav .who hides this on phones - the link row needs the width more.
@@ -3515,9 +3515,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def locked(self):
         n, first = _fails.get(self.client_ip(), (0, 0))
-        if n >= _LOCK_AFTER and time.time() - first < _LOCK_SECONDS:
+        lock_after = mdash_settings.get('lock_after')
+        lock_seconds = mdash_settings.get('lock_minutes') * 60
+        if n >= lock_after and time.time() - first < lock_seconds:
             return True
-        if time.time() - first >= _LOCK_SECONDS:
+        if time.time() - first >= lock_seconds:
             _fails.pop(self.client_ip(), None)
         return False
 
@@ -3956,6 +3958,8 @@ class Handler(BaseHTTPRequestHandler):
                                       "application/json")
             return self.send_body(json.dumps({"genres": catalog_genres(kind)}),
                                   200, "application/json")
+        if mdash_settings.handle_get(self, path, qs):
+            return
         if path == "/topology":
             return self.page_topology()
         if path == "/api/topology":
@@ -4188,6 +4192,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         # /api/packages. Checks session and admin itself.
         if mdash_packages.handle_post(self, p):
+            return
+        # /settings. Checks session and admin itself.
+        if mdash_settings.handle_post(self, p):
             return
         if p == "/api/todo":
             if not self.session_ok():
@@ -4573,7 +4580,8 @@ class Handler(BaseHTTPRequestHandler):
             _fails.pop(self.client_ip(), None)
             audit(user, f"login OK from {self.client_ip()}")
             flags = "; Secure" if self.secure_ctx() else ""
-            cookie = (f"{COOKIE}={make_session(auth, user)}; Path=/; Max-Age={SESSION_SECONDS}"
+            max_age = mdash_settings.get("session_hours") * 3600
+            cookie = (f"{COOKIE}={make_session(auth, user)}; Path=/; Max-Age={max_age}"
                       f"; HttpOnly; SameSite=Lax{flags}")
             return self.redirect("/", [("Set-Cookie", cookie)])
         self.note_fail()

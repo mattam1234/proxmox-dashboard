@@ -54,6 +54,20 @@ FETCH_TIMEOUT = 10          # per peer, per attempt
 STALE_AFTER = 300           # an answer older than this is called stale
 MAX_EXPORT = 4 * 1024 * 1024
 
+
+def _tunable(key, fallback):
+    """A settings value, or the constant above when settings are unavailable.
+
+    Read per use rather than at import, so changing the interval on the
+    settings page takes effect on the next sweep instead of the next restart.
+    """
+    try:
+        import mdash_settings
+        return mdash_settings.get(key)
+    except Exception:
+        return fallback
+
+
 _lock = threading.Lock()
 _poller = None
 
@@ -278,7 +292,7 @@ def start_poller():
                         poll_all()
                 except Exception:
                     pass
-                time.sleep(POLL_INTERVAL)
+                time.sleep(_tunable('fleet_poll_seconds', POLL_INTERVAL))
         _poller = threading.Thread(target=loop, daemon=True)
         _poller.start()
 
@@ -321,7 +335,7 @@ def fleet(include_local=True):
     for e in out:
         f = e.get("fetched")
         e["age"] = (now - f) if f else None
-        e["stale"] = bool(f and (now - f) > STALE_AFTER)
+        e["stale"] = bool(f and (now - f) > _tunable("fleet_stale_seconds", STALE_AFTER))
         e["ok"] = bool(e.get("data")) and not e.get("error") and not e["stale"]
     return out
 
