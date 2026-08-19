@@ -54,6 +54,58 @@ BIND = site.bind_addr(8085)
 DOC = "/var/www/dashboard/index.html"
 AUTH_FILE = "/etc/media-dashboard/auth.json"
 CRED_FILE = "/root/media-stack-credentials.txt"
+
+# What a brand new credentials file says. Nothing but structure and an
+# explanation: this file is the one place on the host where real passwords are
+# written in the clear, so the dashboard creates it empty and never guesses at
+# a value to put in it.
+CRED_SEED = """\
+# Credentials for this host and everything running on it.
+#
+# The Credentials page reads this file live and renders it as tables. Nothing
+# here is ever copied into the generated status page.
+#
+# Format:
+#   === Section ===     starts a group, and becomes a heading
+#   anything else       becomes a row, split into cells on two or more spaces
+#   # at the start      a comment, ignored
+#
+# Uncomment the examples and fill them in, or write your own sections.
+
+=== Hypervisor ===
+# Proxmox VE          https://host:8006     root            <password>
+
+=== Containers ===
+# 103 example         ssh                   root            <password>
+
+=== Services ===
+# Example service     http://host:8080      admin           <password>
+"""
+
+
+def ensure_cred_file():
+    """Create the credentials file if it is not there yet.
+
+    A fresh install has no such file, and the page used to answer that with
+    "credentials file unreadable" - which reads as a fault rather than as
+    "nothing here yet". Writing the template instead gives the page something
+    to render and shows the format, without inventing a single credential.
+
+    O_EXCL so that two requests arriving together cannot truncate each other's
+    work, and 0600 from the moment it exists - this file holds passwords, and
+    a window where it is world-readable is not acceptable.
+    """
+    if os.path.exists(CRED_FILE):
+        return True
+    try:
+        fd = os.open(CRED_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(CRED_SEED)
+        return True
+    except FileExistsError:
+        return True                      # someone else won the race - fine
+    except OSError:
+        return False
 COOKIE = "mdsession"
 SESSION_SECONDS = 12 * 3600
 
@@ -3615,11 +3667,17 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_body(page + DOWNLOAD_JS + extra)
 
     def page_credentials(self):
+        seeded = ensure_cred_file()
         try:
             with open(CRED_FILE) as f:
                 raw = f.read()
         except Exception:
-            return self.send_body("<h1>credentials file unreadable</h1>", 500)
+            msg = ("<h1>credentials file unreadable</h1><p>"
+                   + html.escape(CRED_FILE) +
+                   (" could not be created." if not seeded else
+                    " exists but could not be read.")
+                   + "</p>")
+            return self.send_body(msg, 500)
 
         blocks, title, rows = [], None, []
 
@@ -3647,6 +3705,14 @@ class Handler(BaseHTTPRequestHandler):
              '<div class="warnbox">These are full administrative credentials for the '
              'hypervisor and every container. Anyone who gets past this single login '
              'gets all of them. Put a Cloudflare Access policy in front of this host.</div>']
+        # A file that is still all comments parses to nothing. Say so, rather
+        # than rendering a heading and a warning over blank space.
+        if not any(lines for _, lines in blocks):
+            p.append('<div class="sec">Nothing recorded yet</div>')
+            p.append('<div class="tablewrap"><table><tr><td>'
+                     'No entries yet. Add them to <b>' + html.escape(CRED_FILE)
+                     + '</b> - it was just created with the format and a few '
+                       'commented examples to start from.</td></tr></table></div>')
         for t, lines in blocks:
             if not lines:
                 continue
