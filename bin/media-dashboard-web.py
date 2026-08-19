@@ -4515,4 +4515,11 @@ if __name__ == "__main__":
     # unreachable host must not eat into the collector's start timeout, and the
     # fleet page stays fresh between collector runs. No-op with no peers.
     mdash_fleet.start_poller()
+    # The tunnel connector dials its origin over loopback, so serve there too.
+    # The bridge address alone leaves http://localhost:8085 refused, which the
+    # edge turns into a 502 long before any of this code gets to run.
+    loopback = ("127.0.0.1", BIND[1])
+    if BIND != loopback:
+        threading.Thread(target=ThreadingHTTPServer(loopback, Handler).serve_forever,
+                         daemon=True).start()
     ThreadingHTTPServer(BIND, Handler).serve_forever()
