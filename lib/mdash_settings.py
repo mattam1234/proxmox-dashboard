@@ -285,17 +285,26 @@ def _integration_rows():
 # ------------------------------------------------------------------- page
 
 CSS = """
-.setrow{display:grid;grid-template-columns:1fr 220px;gap:14px;align-items:start;
-padding:14px;border-bottom:1px solid var(--line)}
+/* minmax(0,...), not a bare 1fr. 1fr is minmax(auto,1fr) and that auto floor
+   is the column's min-content width - the icon CDN default is a ~320px
+   unbreakable URL, which gave every row a ~610px minimum and overflowed a
+   phone even once the row had stacked. */
+.setrow{display:grid;grid-template-columns:minmax(0,1fr) 220px;gap:14px;
+align-items:start;padding:14px;border-bottom:1px solid var(--line)}
+.setrow>*{min-width:0}
 .setrow:last-child{border-bottom:0}
 .setrow .lbl{font-weight:600}
 .setrow .hlp{color:var(--muted);font-size:13px;margin-top:3px;max-width:62ch}
 .setrow input.fi,.setrow textarea.fi{width:100%;box-sizing:border-box}
 .setrow textarea.fi{min-height:76px;font-family:ui-monospace,SFMono-Regular,
 Menlo,monospace;font-size:13px;resize:vertical}
-.setrow .dflt{color:var(--muted);font-size:12px;margin-top:4px}
+/* Shrinking the track only helps if the URL can actually break. Safe here in
+   a way it is not in a table: this is a standalone line of secondary text, not
+   a column competing for width, so there are no ragged row heights. */
+.setrow .dflt{color:var(--muted);font-size:12px;margin-top:4px;
+overflow-wrap:anywhere}
 .setact{display:flex;gap:10px;align-items:center;padding:14px}
-@media(max-width:760px){.setrow{grid-template-columns:1fr}}
+@media(max-width:760px){.setrow{grid-template-columns:minmax(0,1fr)}}
 """
 
 PAGE = """<!doctype html><meta charset="utf-8"><title>Settings</title>
