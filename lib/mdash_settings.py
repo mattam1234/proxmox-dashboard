@@ -56,6 +56,7 @@ import time
 from urllib.parse import parse_qs, quote
 
 import mdash_postinstall
+import mdash_update
 
 SETTINGS_FILE = "/etc/media-dashboard/settings.json"
 
@@ -316,6 +317,7 @@ __NAV__
 change is stored, so anything left alone keeps following the shipped default.
 Changes apply on the next request - no restart.</div>
 __MSG__
+__UPD__
 <form method="post" action="/settings">
 __BODY__
 <div class="tablewrap"><div class="setact">
@@ -387,6 +389,13 @@ def page(h, msg="", job=""):
     out = out.replace("__MSG__",
                       f'<div class="warnbox">{html.escape(msg)}</div>' if msg else "")
     out = out.replace("__BODY__", "\n".join(body))
+    # Which version this dashboard is on, at the top of the page people open
+    # when they want to change something about the dashboard itself. The same
+    # panel also sits above the app store's tabs; it is self-contained - its
+    # own styles, its own ids, its own script - so it costs nothing to answer
+    # the question in both of the places it gets asked. This page is admin-only
+    # already, which is the gate the app store applies to it by hand.
+    out = out.replace("__UPD__", mdash_update.PANEL)
     out = out.replace("__INT__", "\n".join(int_rows))
     return out.replace("__POST__", mdash_postinstall.section(job))
 
