@@ -49,6 +49,7 @@ import mdash_fleet                                     # noqa: E402
 import mdash_fleetui                                   # noqa: E402
 import mdash_creds                                     # noqa: E402
 import mdash_update                                    # noqa: E402
+import mdash_settings                                  # noqa: E402
 
 # Listen on the internal bridge, whatever it turned out to be - never on the
 # uplink, which is DHCP and faces the LAN.
@@ -56,10 +57,6 @@ BIND = site.bind_addr(8085)
 DOC = "/var/www/dashboard/index.html"
 AUTH_FILE = "/etc/media-dashboard/auth.json"
 COOKIE = "mdsession"
-SESSION_SECONDS = 12 * 3600
-
-JELLYFIN_KEY_FILE = "/root/.jellyfin-key"
-
 
 def qbit_base():
     return site.base_url("qBittorrent")
@@ -93,8 +90,6 @@ try:
 except Exception:
     pass
 
-_LOCK_AFTER = 5
-_LOCK_SECONDS = 300
 
 
 # ------------------------------------------------------------------ auth
@@ -138,7 +133,7 @@ def verify_user(auth, username, password):
 
 
 def make_session(auth, username):
-    exp = str(int(time.time()) + SESSION_SECONDS)
+    exp = str(int(time.time()) + mdash_settings.get('session_hours') * 3600)
     payload = f"{exp}:{username}"
     sig = hmac.new(auth["secret"].encode(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{exp}.{username}.{sig}"
@@ -230,11 +225,7 @@ _jf_server = None
 
 def _jf_get(path, timeout=20):
     """GET a Jellyfin API path with the server's key. None on any failure."""
-    try:
-        with open(JELLYFIN_KEY_FILE) as f:
-            key = f.read().strip()
-    except Exception:
-        return None
+    key = mdash_usersync.jellyfin_key()
     if not key:
         return None
     try:
@@ -406,7 +397,6 @@ def trash_dir_for(path):
 
 
 THUMB_DIR = "/var/lib/media-dashboard/thumbs"
-THUMB_PX = 96
 THUMB_SRC_MAX = 80 * 1024 * 1024   # skip absurdly large sources
 
 
@@ -464,11 +454,12 @@ def thumb_for(path):
     try:
         with Image.open(src) as im:
             try:
-                im.draft("RGB", (THUMB_PX * 2, THUMB_PX * 2))
+                px = mdash_settings.get("thumb_px")
+                im.draft("RGB", (px * 2, px * 2))
             except Exception:
                 pass
             im = im.convert("RGB")
-            im.thumbnail((THUMB_PX, THUMB_PX), Image.LANCZOS)
+            im.thumbnail((px, px), Image.LANCZOS)
             buf = io.BytesIO()
             im.save(buf, "JPEG", quality=78, optimize=True)
             data = buf.getvalue()
@@ -1286,7 +1277,8 @@ JOB_ACTIONS = {"update.docker", "update.apt", "update.arr", "update.host",
                "deploy.script", "deploy.compose", "catalog.refresh",
                "service.systemd", "service.docker", "service.ct",
                "tunnel.ingress", "pkg.install", "pkg.remove", "pkg.refresh",
-               "template.download", "dashboard.check", "dashboard.update"}
+               "template.download", "dashboard.check",
+               "dashboard.update", "postinstall.run"}
 
 SOURCES_FILE = "/etc/media-dashboard/sources.json"
 
@@ -1646,7 +1638,6 @@ function stick(){
 """
 
 ICON_DIR = "/var/lib/media-dashboard/icons"
-ICON_CDN = "https://cdn.jsdelivr.net/gh/selfhst/icons/svg"
 
 
 def icon_bytes(slug):
@@ -1681,7 +1672,7 @@ def _icon_fetch(name):
     try:
         os.makedirs(ICON_DIR, exist_ok=True)
         r = subprocess.run(["curl", "-sfL", "--max-time", "15",
-                            f"{ICON_CDN}/{name}.svg"],
+                            f"{mdash_settings.get('icon_cdn')}/{name}.svg"],
                            capture_output=True, timeout=20)
         body = r.stdout or b""
         # Guard against caching an error page as though it were artwork.
@@ -1696,6 +1687,48 @@ def _icon_fetch(name):
         return None
 
 
+# Upstream names a few projects differently from the process that runs them,
+# and no amount of trimming bridges that - the mapping has to be stated.
+ICON_ALIASES = {"postgres": "postgresql", "psql": "postgresql",
+                "mongo": "mongodb", "mysqld": "mysql", "httpd": "apache"}
+
+
+def _icon_candidates(n):
+    """Icon names to try for a discovered service, most specific first.
+
+    A discovered service is named after whatever was found listening, so the
+    name arrives carrying a version ("Pgadmin4"), a role word ("Cronicle
+    Server") or a compose suffix - none of which the icon set uses. Trying a
+    few progressively plainer forms resolves most of them. Derived forms must
+    be at least four characters so a name like "Car-Scanner-Web" cannot decay
+    into "car" and pull down some unrelated project's logo; the name as given
+    is always tried in full, however short it is.
+    """
+    # Built-ins first, then whatever the settings page added - so an operator
+    # can teach it a new name without editing this table.
+    aliases = dict(ICON_ALIASES, **mdash_settings.get("icon_aliases"))
+    seen, out = set(), []
+
+    def add(cand, minlen=4):
+        if cand and len(cand) >= minlen and cand not in seen:
+            seen.add(cand)
+            out.append(cand)
+
+    add(n, 1)
+    add(n.replace("-", ""), 1)
+    add(aliases.get(n), 1)
+    bare = re.sub(r"-?\d+$", "", n)              # pgadmin4 -> pgadmin
+    add(bare)
+    add(aliases.get(bare))
+    parts = n.split("-")
+    for i in range(len(parts) - 1, 0, -1):       # cronicle-server -> cronicle
+        stem = "-".join(parts[:i])
+        add(stem)
+        add(aliases.get(stem))
+    add(n + "-home", 1)
+    return out
+
+
 def svc_icon_bytes(name):
     """Icon for a service the hand-drawn sprite does not cover.
 
@@ -1704,6 +1737,13 @@ def svc_icon_bytes(name):
     and then checked against the indexed icon set before anything is fetched,
     so this can only ever resolve to an icon that was already known to exist.
     """
+    # An icon pinned on the settings page is a deliberate answer to "we call
+    # it this, the icon set calls it that", so it is tried before any guess.
+    pinned = mdash_settings.get("service_icons").get((name or "").strip().lower())
+    if pinned:
+        body = _icon_fetch(pinned)
+        if body:
+            return body
     n = re.sub(r"[^a-z0-9]+", "-", (name or "").lower()).strip("-")
     if not n or len(n) > 64:
         return None
@@ -1712,7 +1752,7 @@ def svc_icon_bytes(name):
             have = set(json.load(f).get("icons", []))
     except Exception:
         return None
-    for cand in (n, n.replace("-", ""), n + "-home"):
+    for cand in _icon_candidates(n):
         if cand in have:
             return _icon_fetch(cand)
     return None
@@ -2754,9 +2794,16 @@ function layout(d){
     }
     var first=0;
     while(first<list.length&&!list[first].adj.length)first++;
-    for(j=first-1;j>=0;j--){          // and the same for a run at the very top
-      var hi=list[j+1].y-list[j].h-GAP;
-      if(list[j].y<hi)list[j].y=hi;
+    // A whole column can be link-less - a set of spare disks nothing mounts.
+    // There is then no anchored item for the top run to settle against, and the
+    // pass above has already closed its gaps, so skip it. Walking back from
+    // past the end of the list finds undefined and threw out of layout(),
+    // which left the page with no graph at all.
+    if(first<list.length){
+      for(j=first-1;j>=0;j--){        // and the same for a run at the very top
+        var hi=list[j+1].y-list[j].h-GAP;
+        if(list[j].y<hi)list[j].y=hi;
+      }
     }
   });
 
@@ -3271,6 +3318,8 @@ def nav(active, user=None, admin=False):
         out += a("/usage", "Usage")
     if admin:
         out += a("/tunnel", "Routing")
+    if admin:
+        out += a("/settings", "Settings")
     out += '<span class="sp"></span>'
     if user:
         # .nav .who hides this on phones - the link row needs the width more.
@@ -3458,9 +3507,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def locked(self):
         n, first = _fails.get(self.client_ip(), (0, 0))
-        if n >= _LOCK_AFTER and time.time() - first < _LOCK_SECONDS:
+        lock_after = mdash_settings.get('lock_after')
+        lock_seconds = mdash_settings.get('lock_minutes') * 60
+        if n >= lock_after and time.time() - first < lock_seconds:
             return True
-        if time.time() - first >= _LOCK_SECONDS:
+        if time.time() - first >= lock_seconds:
             _fails.pop(self.client_ip(), None)
         return False
 
@@ -3845,6 +3896,8 @@ class Handler(BaseHTTPRequestHandler):
                                       "application/json")
             return self.send_body(json.dumps({"genres": catalog_genres(kind)}),
                                   200, "application/json")
+        if mdash_settings.handle_get(self, path, qs):
+            return
         if path == "/topology":
             return self.page_topology()
         if path == "/api/topology":
@@ -3929,8 +3982,7 @@ class Handler(BaseHTTPRequestHandler):
             if not item.isalnum():
                 return self.send_body(b"", 400, "image/jpeg")
             try:
-                with open(JELLYFIN_KEY_FILE) as f:
-                    key = f.read().strip()
+                key = mdash_usersync.jellyfin_key()
                 r = subprocess.run(
                     ["curl", "-sf", "--max-time", "10",
                      "-H", f"X-Emby-Token: {key}",
@@ -4097,6 +4149,9 @@ class Handler(BaseHTTPRequestHandler):
                 200, "application/json")
         # /api/packages. Checks session and admin itself.
         if mdash_packages.handle_post(self, p):
+            return
+        # /settings. Checks session and admin itself.
+        if mdash_settings.handle_post(self, p):
             return
         if p == "/api/todo":
             if not self.session_ok():
@@ -4482,7 +4537,8 @@ class Handler(BaseHTTPRequestHandler):
             _fails.pop(self.client_ip(), None)
             audit(user, f"login OK from {self.client_ip()}")
             flags = "; Secure" if self.secure_ctx() else ""
-            cookie = (f"{COOKIE}={make_session(auth, user)}; Path=/; Max-Age={SESSION_SECONDS}"
+            max_age = mdash_settings.get("session_hours") * 3600
+            cookie = (f"{COOKIE}={make_session(auth, user)}; Path=/; Max-Age={max_age}"
                       f"; HttpOnly; SameSite=Lax{flags}")
             return self.redirect("/", [("Set-Cookie", cookie)])
         self.note_fail()
@@ -4497,4 +4553,11 @@ if __name__ == "__main__":
     # unreachable host must not eat into the collector's start timeout, and the
     # fleet page stays fresh between collector runs. No-op with no peers.
     mdash_fleet.start_poller()
+    # The tunnel connector dials its origin over loopback, so serve there too.
+    # The bridge address alone leaves http://localhost:8085 refused, which the
+    # edge turns into a 502 long before any of this code gets to run.
+    loopback = ("127.0.0.1", BIND[1])
+    if BIND != loopback:
+        threading.Thread(target=ThreadingHTTPServer(loopback, Handler).serve_forever,
+                         daemon=True).start()
     ThreadingHTTPServer(BIND, Handler).serve_forever()

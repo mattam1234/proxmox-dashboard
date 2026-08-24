@@ -1135,6 +1135,435 @@ def act_template_download(p):
             ("what is on that storage now", f"pveam list {sh(store)}")]
 
 
+# ---- proxmox post-install
+#
+# The tasks the dashboard's settings page offers as buttons. The web half
+# decides what to show and asks for a task by name; everything that actually
+# touches the host is here, and every builder re-reads the host before it
+# emits a single command - the state the page was rendered from is a snapshot,
+# and the operator may have taken a minute to press the button.
+#
+# Two rules the ordinary actions above do not need:
+#
+# Nothing is overwritten without a copy. Several of these files are also
+# written by the popular post-install scripts, so a task that replaces one
+# stashes the original in PI_STATE first, and revert puts it back. A revert
+# that silently deleted somebody else's configuration would be worse than no
+# revert at all.
+#
+# Every task ends by proving it worked - apt-get update against the repository
+# it just enabled, systemctl status on the units it just changed. A job that
+# reports success without checking is how a host ends up "configured" and
+# broken at the same time.
+
+PI_STATE = os.path.join(STATE_DIR, "postinstall")
+PI_MARK = "managed by media-dashboard post-install"
+
+PI_NAG_JS = "/usr/share/javascript/proxmox-widget-toolkit/proxmoxlib.js"
+PI_NAG_BAK = os.path.join(PI_STATE, "proxmoxlib.js.orig")
+PI_NAG_HOOK = "/etc/apt/apt.conf.d/95mdash-no-nag"
+PI_NAG_SCRIPT = "/usr/local/bin/mdash-nag-patch.sh"
+PI_NAG_TEST = "res.data.status.toLowerCase() !== 'active'"
+
+PI_AUTO = "/etc/apt/apt.conf.d/20auto-upgrades"
+PI_UU = "/etc/apt/apt.conf.d/52unattended-upgrades-local"
+PI_HA_UNITS = ("pve-ha-lrm", "pve-ha-crm", "corosync")
+PI_KSM_PKG = "ksm-control-daemon"
+
+NOINT = "DEBIAN_FRONTEND=noninteractive"
+
+
+def pi_repos():
+    """The repository picture, from the API the GUI's Repositories panel uses."""
+    node = os.uname().nodename
+    txt = run(f"pvesh get /nodes/{sh(node)}/apt/repositories --output-format json",
+              timeout=30)
+    try:
+        return json.loads(txt), node
+    except Exception:
+        raise ValueError("could not read the APT repository configuration")
+
+
+def pi_entries(repos, match):
+    """(path, index, entry) for every repository entry match() accepts."""
+    out = []
+    for f in repos.get("files") or []:
+        for i, r in enumerate(f.get("repositories") or []):
+            if match(r):
+                out.append((f.get("path") or "", i, r))
+    return out
+
+
+def _is_enterprise(r):
+    return any("enterprise.proxmox.com" in u for u in (r.get("URIs") or []))
+
+
+def _is_pve_enterprise(r):
+    """The hypervisor's own enterprise repository, not Ceph's.
+
+    Only used on the revert side, and the asymmetry is deliberate. Apply
+    disables whatever enterprise repositories it finds enabled, because any of
+    them breaks apt on a host with no key. Revert cannot know which of those it
+    was responsible for, so it puts back the one that is always meant to be
+    there on a subscribed host and leaves Ceph alone - turning on a Ceph
+    enterprise repository nobody asked for would just break apt a second way.
+    """
+    return _is_enterprise(r) and not any(
+        "/ceph" in u for u in (r.get("URIs") or []))
+
+
+def _is_nosub(r):
+    return any(c.endswith("no-subscription") for c in (r.get("Components") or []))
+
+
+def _pi_toggle(node, path, index, on):
+    return (f"{'enable' if on else 'disable'} {os.path.basename(path)}#{index}",
+            f"pvesh create /nodes/{sh(node)}/apt/repositories "
+            f"--path {sh(path)} --index {index} --enabled {1 if on else 0}")
+
+
+def pi_repo_apply():
+    """Turn the no-subscription repository on and every enterprise one off.
+
+    Steps are built before any of them runs, so this cannot look at the state
+    the earlier steps will produce. It does not need to: adding a standard
+    repository by handle creates it enabled, so a repository that is absent
+    needs the handle and a repository that is merely disabled needs the toggle,
+    and those two cases cannot both apply to the same entry.
+    """
+    repos, node = pi_repos()
+    steps = []
+    if not any(s.get("handle") == "no-subscription" and s.get("status") is not None
+               for s in repos.get("standard-repos") or []):
+        steps.append(("add the no-subscription repository",
+                      f"pvesh set /nodes/{sh(node)}/apt/repositories "
+                      f"--handle no-subscription"))
+    else:
+        for path, i, r in pi_entries(repos,
+                                     lambda r: _is_nosub(r) and not r.get("Enabled")):
+            steps.append(_pi_toggle(node, path, i, True))
+    for path, i, r in pi_entries(repos,
+                                 lambda r: _is_enterprise(r) and r.get("Enabled")):
+        steps.append(_pi_toggle(node, path, i, False))
+    if not steps:
+        raise ValueError("the repositories are already set up this way")
+    steps.append(("check apt can reach it now",
+                  f"{NOINT} apt-get update -o Acquire::Retries=1"))
+    return steps
+
+
+def pi_repo_revert():
+    """Put the enterprise repository back and take no-subscription off."""
+    repos, node = pi_repos()
+    steps = []
+    if not any(s.get("handle") == "enterprise" and s.get("status") is not None
+               for s in repos.get("standard-repos") or []):
+        steps.append(("add the enterprise repository",
+                      f"pvesh set /nodes/{sh(node)}/apt/repositories "
+                      f"--handle enterprise"))
+    else:
+        for path, i, r in pi_entries(
+                repos, lambda r: _is_pve_enterprise(r) and not r.get("Enabled")):
+            steps.append(_pi_toggle(node, path, i, True))
+    for path, i, r in pi_entries(repos, lambda r: _is_nosub(r) and r.get("Enabled")):
+        steps.append(_pi_toggle(node, path, i, False))
+    if not steps:
+        raise ValueError("the enterprise repository is already the one in use")
+    # Deliberately not fatal: without a subscription key this update is
+    # *expected* to fail with 401, which is the whole reason the change being
+    # reverted existed. Reporting it as a failed job would be misleading.
+    steps.append(("apt update (a 401 here is expected without a key)",
+                  f"{NOINT} apt-get update -o Acquire::Retries=1 || true"))
+    return steps
+
+
+PI_NAG_SH = f"""#!/bin/sh
+# {PI_MARK} (task: nag)
+#
+# Patches out the check that raises the "no valid subscription" dialogue in the
+# Proxmox web GUI. Run from an apt hook as well as directly, because upgrading
+# proxmox-widget-toolkit ships a fresh copy of the file and puts it back.
+#
+# This does not create or fake a subscription. It disables one client-side test.
+set -e
+JS={PI_NAG_JS}
+BAK={PI_NAG_BAK}
+[ -f "$JS" ] || exit 0
+# Keep the first untouched copy we ever see; that is what revert restores.
+if [ ! -f "$BAK" ]; then
+    mkdir -p "$(dirname "$BAK")"
+    cp -a "$JS" "$BAK"
+fi
+if ! grep -q "toLowerCase() !== 'active'" "$JS"; then
+    exit 0                      # already patched, nothing to do
+fi
+sed -i "s/res\\.data\\.status\\.toLowerCase() !== 'active'/false/g" "$JS"
+# pveproxy serves the pre-compressed copy when the browser asks for it, so a
+# stale .gz would undo the patch for every client that supports gzip.
+if [ -f "$JS.gz" ]; then
+    gzip -9 -c "$JS" > "$JS.gz"
+fi
+echo "patched $JS"
+"""
+
+PI_NAG_HOOK_CONF = f"""// {PI_MARK} (task: nag)
+// Re-applies the patch after any package upgrade, since upgrading the widget
+// toolkit restores the original file.
+DPkg::Post-Invoke {{ "{PI_NAG_SCRIPT} >/dev/null 2>&1 || true"; }};
+"""
+
+
+def pi_nag_apply():
+    if not os.path.exists(PI_NAG_JS):
+        raise ValueError("the Proxmox widget toolkit is not installed on this host")
+    with open(PI_NAG_JS, errors="replace") as f:
+        js = f.read()
+    if PI_NAG_TEST not in js:
+        raise ValueError("the subscription check is already patched out")
+    return [
+        ("keep the original", f"install -d -m 755 {sh(PI_STATE)} && "
+                              f"cp -an {sh(PI_NAG_JS)} {sh(PI_NAG_BAK)}"),
+        ("install the patch script", f"tee {sh(PI_NAG_SCRIPT)} >/dev/null && "
+                                     f"chmod 0755 {sh(PI_NAG_SCRIPT)}", PI_NAG_SH),
+        ("install the apt hook", f"tee {sh(PI_NAG_HOOK)} >/dev/null && "
+                                 f"chmod 0644 {sh(PI_NAG_HOOK)}", PI_NAG_HOOK_CONF),
+        ("patch the file", PI_NAG_SCRIPT),
+        ("restart pveproxy", "systemctl restart pveproxy"),
+        ("confirm", f"if grep -q \"toLowerCase() !== 'active'\" {sh(PI_NAG_JS)}; "
+                    f"then echo 'the check is STILL THERE - the patch did not "
+                    f"take'; exit 1; else echo 'the check is gone from the "
+                    f"served file'; fi"),
+    ]
+
+
+def pi_nag_revert():
+    if not os.path.exists(PI_NAG_BAK):
+        raise ValueError("there is no saved original to restore - this host's "
+                         "patch was not applied from here")
+    return [
+        ("restore the original", f"cp -a {sh(PI_NAG_BAK)} {sh(PI_NAG_JS)}"),
+        ("rebuild the compressed copy",
+         f"[ -f {sh(PI_NAG_JS)}.gz ] && gzip -9 -c {sh(PI_NAG_JS)} > "
+         f"{sh(PI_NAG_JS)}.gz; true"),
+        ("remove the hook and script",
+         f"rm -f {sh(PI_NAG_HOOK)} {sh(PI_NAG_SCRIPT)} {sh(PI_NAG_BAK)}"),
+        ("restart pveproxy", "systemctl restart pveproxy"),
+    ]
+
+
+PI_AUTO_CONF = f"""// {PI_MARK} (task: updates)
+// How often apt's daily timer does each thing. 1 = every day, 0 = never.
+APT::Periodic::Enable "1";
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Download-Upgradeable-Packages "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+"""
+
+PI_UU_CONF = f"""// {PI_MARK} (task: updates)
+//
+// Dry run:  unattended-upgrade --dry-run --debug
+// Log:      /var/log/unattended-upgrades/
+
+// Every configured origin - the literal reading of "keep this host updated".
+// This cannot walk the host onto a new major release: the suites are pinned in
+// /etc/apt/sources.list.d, so moving to the next Debian or PVE stays a
+// deliberate manual act.
+//
+// #clear first, because Origins-Pattern is a list and would otherwise append
+// to the entries shipped in 50unattended-upgrades.
+#clear Unattended-Upgrade::Origins-Pattern;
+Unattended-Upgrade::Origins-Pattern {{
+        "o=*";
+}};
+
+// Nothing is excluded by default. This is the hook to reach for if a specific
+// package ever proves disruptive, e.g. "proxmox-kernel-.*";
+#clear Unattended-Upgrade::Package-Blacklist;
+Unattended-Upgrade::Package-Blacklist {{
+}};
+
+// The single most important guard on a Proxmox host: an unattended run must
+// never remove a package. A dist-upgrade that resolved by dropping proxmox-ve
+// would strip the hypervisor from under the guests. With these off, an upgrade
+// that would require a removal is skipped and reported instead.
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "false";
+Unattended-Upgrade::Remove-New-Unused-Dependencies "false";
+Unattended-Upgrade::Remove-Unused-Dependencies "false";
+Unattended-Upgrade::Allow-downgrade "false";
+
+// Smaller dpkg transactions, so an interruption leaves a consistent state.
+Unattended-Upgrade::MinimalSteps "true";
+
+// The host never reboots on its own - guests depend on it. A new kernel
+// installs and waits, and /run/reboot-required is set for the dashboard to
+// report.
+Unattended-Upgrade::Automatic-Reboot "false";
+
+Unattended-Upgrade::Mail "root";
+Unattended-Upgrade::MailReport "on-change";
+Unattended-Upgrade::SyslogEnable "true";
+Unattended-Upgrade::SyslogFacility "daemon";
+"""
+
+
+def _pi_keep(path):
+    """Stash a file we are about to replace, unless it is already ours.
+
+    cp -n so that a second apply does not overwrite the stash with our own
+    file and lose the original for good.
+    """
+    return (f"keep the existing {os.path.basename(path)}",
+            f"install -d -m 755 {sh(PI_STATE)}; "
+            f"if [ -f {sh(path)} ] && ! grep -q {sh(PI_MARK)} {sh(path)}; then "
+            f"cp -an {sh(path)} {sh(os.path.join(PI_STATE, os.path.basename(path)))} "
+            f"&& echo 'saved the previous version'; else echo 'nothing to save'; fi")
+
+
+def _pi_restore(path):
+    saved = os.path.join(PI_STATE, os.path.basename(path))
+    return (f"restore or remove {os.path.basename(path)}",
+            f"if [ -f {sh(saved)} ]; then mv -f {sh(saved)} {sh(path)} && "
+            f"echo 'put the previous version back'; else rm -f {sh(path)} && "
+            f"echo 'removed'; fi")
+
+
+def pi_updates_apply():
+    steps = []
+    if not run("dpkg-query -W -f '${Status}' unattended-upgrades 2>/dev/null"
+               ).startswith("install ok"):
+        steps.append(("install unattended-upgrades",
+                      f"{NOINT} apt-get install -y unattended-upgrades"))
+    steps += [
+        _pi_keep(PI_AUTO),
+        ("write the schedule", f"tee {sh(PI_AUTO)} >/dev/null && "
+                               f"chmod 0644 {sh(PI_AUTO)}", PI_AUTO_CONF),
+        _pi_keep(PI_UU),
+        ("write the policy", f"tee {sh(PI_UU)} >/dev/null && "
+                             f"chmod 0644 {sh(PI_UU)}", PI_UU_CONF),
+        ("enable the timers",
+         "systemctl enable --now apt-daily.timer apt-daily-upgrade.timer"),
+        ("what apt now believes",
+         "apt-config dump | grep -E '^APT::Periodic' || true"),
+        # A dry run is the only honest confirmation: it resolves the real
+        # package set against the real repositories and says what it would do.
+        ("dry run", "unattended-upgrade --dry-run --debug 2>&1 | tail -25"),
+    ]
+    return steps
+
+
+def pi_updates_revert():
+    return [
+        _pi_restore(PI_AUTO),
+        _pi_restore(PI_UU),
+        ("what apt now believes",
+         "apt-config dump | grep -E '^APT::Periodic' || echo 'no periodic settings'"),
+    ]
+
+
+def pi_ha_apply():
+    if os.path.exists("/etc/pve/corosync.conf"):
+        raise ValueError("this node is part of a cluster - disabling the HA "
+                         "stack would break it")
+    units = " ".join(PI_HA_UNITS)
+    return [
+        ("stop and disable", f"systemctl disable --now {units}"),
+        ("state", f"systemctl is-enabled {units}; true"),
+    ]
+
+
+def pi_ha_revert():
+    units = " ".join(PI_HA_UNITS)
+    return [
+        ("enable and start", f"systemctl enable --now {units}"),
+        ("state", f"systemctl is-enabled {units}; true"),
+    ]
+
+
+def pi_ksm_apply():
+    """Enable Proxmox's KSM tuner.
+
+    ksm-control-daemon, not Debian's ksmtuned: both install a unit called
+    ksmtuned, and a PVE host that ends up with the pair of them has two daemons
+    writing to /sys/kernel/mm/ksm. Presence is judged by the unit for the same
+    reason - on a stock PVE host the daemon is already there.
+    """
+    steps = []
+    if not run("systemctl cat ksmtuned 2>/dev/null | head -1"):
+        steps.append((f"install {PI_KSM_PKG}",
+                      f"{NOINT} apt-get install -y {sh(PI_KSM_PKG)}"))
+    steps += [
+        ("enable and start", "systemctl enable --now ksmtuned"),
+        ("state", "systemctl --no-pager --lines=5 status ksmtuned || true"),
+    ]
+    return steps
+
+
+def pi_ksm_revert():
+    return [
+        ("stop and disable", "systemctl disable --now ksmtuned"),
+        # 2 tells KSM to unmerge what it shared and stop; leaving it at 1 with
+        # the tuner gone would keep the kernel scanning forever.
+        ("unmerge the shared pages",
+         "echo 2 > /sys/kernel/mm/ksm/run 2>/dev/null; "
+         "cat /sys/kernel/mm/ksm/pages_sharing 2>/dev/null || true"),
+    ]
+
+
+def pi_microcode_pkg():
+    try:
+        with open("/proc/cpuinfo") as f:
+            info = f.read(4096)
+    except OSError:
+        info = ""
+    if "GenuineIntel" in info:
+        return "intel-microcode"
+    if "AuthenticAMD" in info:
+        return "amd64-microcode"
+    raise ValueError("no microcode package is published for this CPU")
+
+
+def pi_microcode_apply():
+    pkg = pi_microcode_pkg()
+    return [
+        ("refresh package lists", f"{NOINT} apt-get update"),
+        (f"install {pkg}", f"{NOINT} apt-get install -y {sh(pkg)}"),
+        # The bootloader loads it as an initrd; until the next boot the CPU is
+        # still running what it booted with, and saying so avoids a false sense
+        # that the errata are already fixed.
+        ("current revision",
+         "grep -m1 microcode /proc/cpuinfo; "
+         "echo '(the new revision loads at the next boot)'"),
+    ]
+
+
+def pi_microcode_revert():
+    pkg = pi_microcode_pkg()
+    return [("remove it", f"{NOINT} apt-get purge -y {sh(pkg)}")]
+
+
+# Task id -> the two builders. The web half knows these ids and nothing else:
+# it cannot name a file, a unit or a package, only one of these.
+PI_TASKS = {
+    "repo":      (pi_repo_apply, pi_repo_revert),
+    "nag":       (pi_nag_apply, pi_nag_revert),
+    "updates":   (pi_updates_apply, pi_updates_revert),
+    "ha":        (pi_ha_apply, pi_ha_revert),
+    "ksm":       (pi_ksm_apply, pi_ksm_revert),
+    "microcode": (pi_microcode_apply, pi_microcode_revert),
+}
+
+
+def act_postinstall(p):
+    task = need_slug(p, "task")
+    op = str(p.get("op") or "")
+    if task not in PI_TASKS:
+        raise ValueError(f"unknown post-install task: {task}")
+    if op not in ("apply", "revert"):
+        raise ValueError("op must be apply or revert")
+    return PI_TASKS[task][0 if op == "apply" else 1]()
+
+
 ACTIONS = {
     "catalog.refresh": act_catalog_refresh,
     "pkg.install":    act_pkg_install,
@@ -1153,6 +1582,7 @@ ACTIONS = {
     "dashboard.update": act_dashboard_update,
     "deploy.script":  act_deploy_script,
     "deploy.compose": act_deploy_compose,
+    "postinstall.run": act_postinstall,
 }
 
 

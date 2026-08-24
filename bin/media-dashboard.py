@@ -22,6 +22,9 @@ import time
 sys.path.insert(0, "/usr/local/lib/mdash")
 import mdash_site as site                                # noqa: E402
 import mdash_fleet as fleet                              # noqa: E402
+# Only for jellyfin_key(): user sync owns the config the API key is stored in,
+# and this file needs the same key to read the library.
+import mdash_usersync as usersync                        # noqa: E402
 
 OUT_DIR = "/var/www/dashboard"
 OUT_FILE = os.path.join(OUT_DIR, "index.html")
@@ -191,9 +194,6 @@ def media_disks():
     return rows
 
 
-JELLYFIN_KEY_FILE = "/root/.jellyfin-key"
-
-
 def jellyfin_base():
     """Where Jellyfin answers on this host, or '' if it does not run here."""
     return site.base_url("Jellyfin")
@@ -204,11 +204,7 @@ def recently_added(limit=18):
     base = jellyfin_base()
     if not base:
         return []
-    try:
-        with open(JELLYFIN_KEY_FILE) as f:
-            key = f.read().strip()
-    except Exception:
-        return []
+    key = usersync.jellyfin_key()
     if not key:
         return []
     users = curl_json(f"{base}/Users", headers=f"X-Emby-Token: {key}")
@@ -284,7 +280,13 @@ def services():
     """Every service on this host, discovered and version-probed."""
     out = []
     for s in site.services_list():
-        row = {"name": s["name"], "ct": f"{s['cid']} {s['ct']}",
+        # Something found through the tunnel runs somewhere this host cannot
+        # look inside, so it is labelled by where it answers instead of by a
+        # container it does not have.
+        where = (f"{s['cid']} {s['ct']}" if s.get("cid") is not None
+                 else s.get("ip") or "remote")
+        row = {"name": s["name"], "ct": where, "remote": bool(s.get("remote")),
+               "found_by": s.get("found_by", ""), "ip": s.get("ip") or "",
                "url": s.get("url") or "-",
                "host": s.get("host") or ("internal only" if s.get("url")
                                          else s.get("role") or ""),
@@ -310,7 +312,9 @@ def services():
             cf["host"] = "tunnel"
             if conns:
                 cf["note"] = f"{conns} conns/24h"
-    out.sort(key=lambda r: (r["cid"], r["name"]))
+    # A service found through the tunnel has no container id to sort by, so it
+    # sorts after everything that does, by name.
+    out.sort(key=lambda r: (r["cid"] is None, r["cid"] or 0, r["name"]))
     return out
 
 
@@ -558,11 +562,7 @@ def _service_volumes(keys):
             use.setdefault(svc, []).append((path, role))
 
     # Jellyfin: every library location it has been given.
-    try:
-        with open(JELLYFIN_KEY_FILE) as f:
-            jk = f.read().strip()
-    except Exception:
-        jk = ""
+    jk = usersync.jellyfin_key()
     if jk:
         for lib in curl_json(f"{jellyfin_base()}/Library/VirtualFolders",
                              headers=f"X-Emby-Token: {jk}") or []:
@@ -735,9 +735,28 @@ def topology(h, cts, svcs, disks):
     # --- services, each pinned inside its guest ----------------------------
     known_ids = {c["id"] for c in cts}
     for s in svcs:
-        cid = int(s["ct"].split()[0])
-        if cid not in known_ids:
+        cid = s.get("cid")
+        if cid is None:
+            # Published through the tunnel, running somewhere this host cannot
+            # enter. Group it under the address it answers on, so it is drawn
+            # in the graph as what it is rather than dropped for having no
+            # container - which is why the catalogue and downloads pages used
+            # to come up empty.
+            ip = s.get("ip") or "elsewhere"
+            gid = f"remote:{ip}"
+            if gid not in {n["id"] for n in nodes}:
+                node(id=gid, kind="ct", label=ip, sub="reached over the network",
+                     zone="compute", status="ok", icon="generic",
+                     meta=[["Address", ip],
+                           ["Seen via", "Cloudflare tunnel route"],
+                           ["Identified", "no - not a guest this host can "
+                                          "inspect"]])
+                edges.append({"from": "host", "to": gid, "kind": "net",
+                              "label": "reaches"})
+        elif cid not in known_ids:
             continue
+        else:
+            gid = f"ct:{cid}"
         up = s["code"] in ("200", "301", "302", "307", "308", "401", "403")
         # A discovered port that does not speak HTTP is not broken - it is just
         # not a web service (a BitTorrent listener, say). Never call it down.
@@ -760,7 +779,7 @@ def topology(h, cts, svcs, disks):
             umeta.append(["Update", "running ahead of the latest stable release"])
 
         node(id=f"svc:{s['name']}", kind="service", label=s["name"], sub=sub,
-             zone="compute", group=f"ct:{cid}",
+             zone="compute", group=gid,
              status=status, icon=s.get("icon") or "generic",
              link=s["url"] if s["url"].startswith("http") else None,
              discovered=bool(s.get("discovered")),
@@ -861,6 +880,57 @@ def topology(h, cts, svcs, disks):
                 seen_disk.add(did)
             edges.append({"from": f"vol:{path}", "to": did, "kind": "storage",
                           "label": f["dev"]})
+
+    # --- the pool, its branches, and who has it mounted --------------------
+    stor = site.storage_info()
+    guest_by_ip = {g.get("ip"): g for g in (site.load().get("guests") or [])
+                   if g.get("ip")}
+    for pool in stor.get("pools", []):
+        pid = f"vol:{pool['target']}"
+        if pid not in {n["id"] for n in nodes}:
+            continue
+        # A union pool's mount source is its own abbreviation, so the link to
+        # the disks underneath has to be drawn from the branch list instead -
+        # without this the pool floats unattached and the disks look idle.
+        for b in pool.get("branches", []):
+            bid = f"vol:{b['target']}"
+            if bid in {n["id"] for n in nodes}:
+                edges.append({"from": pid, "to": bid, "kind": "storage",
+                              "label": "branch"})
+
+    # An export says who may mount; a live connection says who has. Only the
+    # second is drawn, so this stays a picture of the system and not of the
+    # config.
+    exports = stor.get("exports", {})
+    for ip in stor.get("nfs_clients", []):
+        g = guest_by_ip.get(ip)
+        for path in exports:
+            vid = f"vol:{path}"
+            if vid not in {n["id"] for n in nodes}:
+                continue
+            if g:
+                edges.append({"from": f"ct:{g['id']}", "to": vid,
+                              "kind": "storage", "label": "NFS"})
+            else:
+                # A client we cannot name: it answers on the export but is not
+                # a guest this host can see into - a VM without a guest agent,
+                # or a machine elsewhere on the network. It shares an id with
+                # the services published from the same address, so a machine
+                # that both mounts the share and serves something is one node
+                # with both sets of links, not two nodes telling half a story.
+                rid = f"remote:{ip}"
+                if rid not in {n["id"] for n in nodes}:
+                    node(id=rid, kind="ct", label=ip,
+                         sub="reached over the network", zone="compute",
+                         status="ok", icon="generic",
+                         meta=[["Address", ip],
+                               ["Seen via", "NFS connection to this host"],
+                               ["Identified", "no - not a guest this host can "
+                                              "inspect"]])
+                    edges.append({"from": "host", "to": rid, "kind": "net",
+                                  "label": "reaches"})
+                edges.append({"from": rid, "to": vid, "kind": "storage",
+                              "label": "NFS"})
 
     # Services pointed at a volume.
     for svc, uses in svc_vol.items():

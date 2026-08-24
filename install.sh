@@ -164,11 +164,14 @@ WantedBy=multi-user.target
 UNIT
 
 # The admin terminal talks to the host tmux server over its socket in /tmp.
-# PrivateTmp=yes hides it, so bind that one path back in.
+# PrivateTmp=yes hides it, so bind that one path back in. The leading "-" makes
+# a missing socket dir non-fatal - there is no tmux server until something
+# starts one, and without it systemd would fail the whole unit at NAMESPACE
+# setup and take the dashboard down with it.
 install -d -m 0755 "$UNITS/media-dashboard-web.service.d"
 cat > "$UNITS/media-dashboard-web.service.d/10-tmux.conf" <<'UNIT'
 [Service]
-BindPaths=/tmp/tmux-0
+BindPaths=-/tmp/tmux-0
 UNIT
 
 # Storage roots are detected, so grant the web service access to whatever this
