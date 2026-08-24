@@ -55,6 +55,8 @@ import sys
 import time
 from urllib.parse import parse_qs, quote
 
+import mdash_postinstall
+
 SETTINGS_FILE = "/etc/media-dashboard/settings.json"
 
 # key, group, label, kind, default, lo, hi, help
@@ -283,7 +285,6 @@ def _integration_rows():
 # ------------------------------------------------------------------- page
 
 CSS = """
-<style>
 .setrow{display:grid;grid-template-columns:1fr 220px;gap:14px;align-items:start;
 padding:14px;border-bottom:1px solid var(--line)}
 .setrow:last-child{border-bottom:0}
@@ -295,7 +296,6 @@ Menlo,monospace;font-size:13px;resize:vertical}
 .setrow .dflt{color:var(--muted);font-size:12px;margin-top:4px}
 .setact{display:flex;gap:10px;align-items:center;padding:14px}
 @media(max-width:760px){.setrow{grid-template-columns:1fr}}
-</style>
 """
 
 PAGE = """<!doctype html><meta charset="utf-8"><title>Settings</title>
@@ -316,6 +316,8 @@ __BODY__
 </div></div>
 </form>
 __INT__
+<a id="postinstall"></a>
+__POST__
 """
 
 
@@ -344,10 +346,10 @@ def _field_html(f, cur):
             f'</div><div>{ctl}</div></div>')
 
 
-def page(h, msg=""):
+def page(h, msg="", job=""):
     cur = load()
     nav = _main_attr("nav")
-    css = _main_attr("CSS", "") + CSS
+    css = _main_attr("CSS", "") + CSS + mdash_postinstall.CSS
     body = []
     for g in GROUPS:
         body.append(f'<div class="sec">{html.escape(g)}</div>')
@@ -376,7 +378,8 @@ def page(h, msg=""):
     out = out.replace("__MSG__",
                       f'<div class="warnbox">{html.escape(msg)}</div>' if msg else "")
     out = out.replace("__BODY__", "\n".join(body))
-    return out.replace("__INT__", "\n".join(int_rows))
+    out = out.replace("__INT__", "\n".join(int_rows))
+    return out.replace("__POST__", mdash_postinstall.section(job))
 
 
 # --------------------------------------------------------------- handlers
@@ -388,12 +391,18 @@ def handle_get(h, path, qs):
     if not h.is_admin():
         h.send_body("<h1>403</h1><p>Admins only.</p>", 403)
         return True
-    h.send_body(page(h, (parse_qs(qs).get("msg") or [""])[0][:200]))
+    q = parse_qs(qs)
+    h.send_body(page(h, (q.get("msg") or [""])[0][:200],
+                     (q.get("job") or [""])[0][:64]))
     return True
 
 
 def handle_post(h, path):
     """Handle a settings save. Returns True when it took the request."""
+    # The post-install tasks live on this page but are their own thing: they
+    # ask the runner to change the host rather than writing a settings file.
+    if mdash_postinstall.handle_post(h, path):
+        return True
     if path != "/settings":
         return False
     if not h.session_ok():
