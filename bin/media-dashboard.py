@@ -1102,7 +1102,10 @@ gap:var(--gap);align-items:stretch;margin-top:20px}
 .midright{min-width:0}
 /* clears the sticky nav bar rather than sliding under it */
 .midright #todo{position:sticky;top:66px}
-@media (max-width:1150px){.mid{grid-template-columns:1fr}
+/* 1300, not 1150. The services table's max-content is ~830px; at 7/10 of the
+   band that needs a ~1300px viewport. Below it the page goes single column and
+   the table gets the full width, so the rows never have to wrap either way. */
+@media (max-width:1300px){.mid{grid-template-columns:1fr}
 .midright #todo{position:static}}
 /* Fill the column: every cell shrinks to its content except the first,
    which absorbs the remaining width so the table spans the pane. Confined to
@@ -1114,15 +1117,16 @@ table.fill th,table.fill td{width:1%;white-space:nowrap}
 table.fill th:first-child,table.fill td:first-child{width:auto;white-space:normal}
 /* Services also lets the public-hostname column breathe. */
 table.fill2 th:last-child,table.fill2 td:last-child{width:auto}
-/* The services table wants ~830px of nowrap columns but the 3fr band gives it
-   about 730px at a 1280px viewport, so it grew an inner horizontal scrollbar
-   instead of fitting. The two link columns hold URLs and hostnames - by far
-   the widest text - so they wrap; version, status and container stay nowrap so
-   the thing still reads as a table. */
-table.fill2 th:nth-child(5),table.fill2 td:nth-child(5),
-table.fill2 th:last-child,table.fill2 td:last-child{
-white-space:normal;overflow-wrap:anywhere}
-/* Same for the two client-rendered panels, whose first column is free text. */
+/* Deliberately NOT wrapping the link columns. Every cell here carries
+   width:1% (the shrink-to-minimum trick), and overflow-wrap:anywhere - unlike
+   break-word - also drops an element's min-content width to about one
+   character. Together those let the browser squeeze the URL and hostname
+   columns to almost nothing and wrap them over several lines, but only in the
+   rows whose text is long, which is what made the row heights ragged. The
+   table is given enough room by the breakpoint below instead. */
+/* The client-rendered panels DO want this: torrent names and file paths are
+   long unbroken strings that cannot break at all otherwise, and there the
+   first column is the flexible one, so a two-line name is expected. */
 #downloads table td:first-child,#filebrowser table td:first-child{
 white-space:normal;overflow-wrap:anywhere}}
 .sec2{margin:22px 0 10px;font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
