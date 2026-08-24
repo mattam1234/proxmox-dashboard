@@ -45,6 +45,12 @@ call is written to the dashboard audit log.
 Display deliberately reads Claude's own transcript files rather than only the
 live stream, so sessions started from a terminal - not just from this page -
 show up here with full history.
+
+*Follow-ups.* A run is one-shot and gets no stdin, so a message typed while one
+is in flight cannot be handed to it. It is held in a per-conversation queue
+(persisted, so a dashboard restart does not swallow it) and sent as `--resume`
+once that conversation goes idle. Stopping a run drops its queue: stop means
+abandon this line of work. See the follow-ups section below.
 """
 import glob
 import json
@@ -63,6 +69,11 @@ UNIT_PREFIX = "mdash-claude-"
 
 MAX_CONCURRENT = 2                # simultaneous runs started from this page
 MAX_PROMPT = 8000                 # characters
+MAX_QUEUED = 5                    # follow-ups held per conversation
+QUEUE_SWEEP = 3.0                 # seconds between attempts to drain the queue
+# Follow-ups outlive this process: a dashboard restart must not swallow a
+# message the admin has already typed and been told is waiting.
+QUEUE_FILE = "/var/lib/media-dashboard/claude-queue.json"
 MAX_BODY = 32 * 1024              # bytes of POST body
 KEEP_RUNS = 40                    # run records held in memory
 SESSION_LIST_MAX = 80
@@ -147,6 +158,11 @@ def rate_limit_snapshot():
 _runs = {}                        # id -> run record
 _run_seq = [0]
 _runs_lock = threading.Lock()
+
+_queue = {}                       # sid -> [follow-ups waiting for it to go idle]
+_queue_seq = [0]
+_queue_lock = threading.Lock()
+_sweeper = [None]                 # the one thread that drains _queue
 
 _tcache = {}                      # transcript path -> incremental parse state
 _mcache = {}                      # transcript path -> (size, mtime, meta)
@@ -776,22 +792,43 @@ def _reader(r, proc):
                           f"cost={r.get('cost')}")
 
 
+def _validate_prompt(prompt):
+    """Returns (cleaned_prompt, error). Shared by an immediate and a queued run."""
+    prompt = (prompt or "").strip()
+    if not prompt:
+        return "", "empty prompt"
+    if len(prompt) > MAX_PROMPT:
+        return "", f"prompt too long (limit {MAX_PROMPT} characters)"
+    return prompt, None
+
+
+def _validate_opts(model, effort, mode, agent):
+    """Reject bad run options, or None when they are all fine.
+
+    Checked when a follow-up is queued as well as when it is launched, so a
+    typo is refused while the admin is still looking at the box rather than
+    minutes later when its turn finally comes round.
+    """
+    if model and not MODEL_OK.match(model):
+        return "bad model"
+    if effort and effort not in EFFORT_LEVELS:
+        return "bad effort level"
+    if mode and mode not in PERMISSION_MODES:
+        return "bad permission mode"
+    if agent and (not NAME_OK.match(agent) or agent not in list_agent_types()):
+        return "bad agent"
+    return None
+
+
 def start_run(user, prompt, resume_sid=None, model=None, effort=None,
               mode=None, agent=None):
     """Launch one headless run. Returns (run_record, error_message)."""
-    prompt = (prompt or "").strip()
-    if not prompt:
-        return None, "empty prompt"
-    if len(prompt) > MAX_PROMPT:
-        return None, f"prompt too long (limit {MAX_PROMPT} characters)"
-    if model and not MODEL_OK.match(model):
-        return None, "bad model"
-    if effort and effort not in EFFORT_LEVELS:
-        return None, "bad effort level"
-    if mode and mode not in PERMISSION_MODES:
-        return None, "bad permission mode"
-    if agent and (not NAME_OK.match(agent) or agent not in list_agent_types()):
-        return None, "bad agent"
+    prompt, err = _validate_prompt(prompt)
+    if err:
+        return None, err
+    err = _validate_opts(model, effort, mode, agent)
+    if err:
+        return None, err
 
     cwd = DEFAULT_CWD
     if resume_sid:
@@ -886,6 +923,7 @@ def stop_run(user, jid, sid=None):
                 return "run already finished"
             r["stopped"] = True
             unit = r["unit"]
+            sid = sid or r["sid"]
     if not unit:
         unit = unit_for_sid(sid) if sid else None
     if not unit:
@@ -895,7 +933,226 @@ def stop_run(user, jid, sid=None):
     except Exception as e:
         return str(e)[:200]
     _audit(user, f"CLAUDE STOP run={jid} unit={unit}")
+    # Stop means abandon this line of work, so anything queued behind the run
+    # goes with it rather than firing into a conversation just killed.
+    clear_queue(user, sid)
     return None
+
+
+# ---------------------------------------------------------------- follow-ups
+# A run is a one-shot `claude -p` with stdin on /dev/null (see start_run), so a
+# message typed while one is in flight cannot be injected into it. Rather than
+# refuse it and lose what the admin wrote, it waits here and goes out as
+# `--resume` once the conversation is idle - which is what makes the page feel
+# like a conversation rather than a series of unrelated one-shot runs.
+#
+# Stopping a run drops that conversation's queue on purpose. Stop means abandon
+# this line of work, and firing a follow-up into a run the admin just killed -
+# as root on the hypervisor - is the wrong way to read that.
+
+# Refusals that time can cure. A follow-up stays queued for these; anything
+# else is a fact about the message that will not change, so it is dropped with
+# a reason rather than retried forever.
+TRANSIENT_REFUSALS = ("already going", "already has a run in flight",
+                      "open in a terminal")
+
+
+def _queue_save():
+    """Persist the queue. Caller holds _queue_lock."""
+    rows = [q for sid in sorted(_queue) for q in _queue[sid]]
+    tmp = QUEUE_FILE + ".tmp"
+    try:
+        os.makedirs(os.path.dirname(QUEUE_FILE), exist_ok=True)
+        with open(tmp, "w") as f:
+            json.dump({"queued": rows}, f, indent=1)
+        # Queued prompts are admin instructions to a root agent; same footing
+        # as the rest of /etc/media-dashboard.
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, QUEUE_FILE)
+    except Exception:
+        pass
+
+
+def _queue_load():
+    """Re-read the queue at startup, re-validating rather than trusting it.
+
+    Only shape and identity are checked here. Run options are checked again by
+    start_run when the follow-up is actually launched, so a mangled file costs
+    one dropped message with an audit line, never an unintended argument.
+    """
+    try:
+        with open(QUEUE_FILE) as f:
+            data = json.load(f)
+    except Exception:
+        return
+    rows = data.get("queued") if isinstance(data, dict) else None
+    if not isinstance(rows, list):
+        return
+    top = 0
+    for q in rows[:MAX_QUEUED * SESSION_LIST_MAX]:
+        if not isinstance(q, dict):
+            continue
+        sid = str(q.get("sid") or "")
+        prompt = str(q.get("prompt") or "").strip()
+        if not SID_OK.match(sid) or not prompt:
+            continue
+        try:
+            qid = int(q.get("qid") or 0)
+        except (TypeError, ValueError):
+            continue
+        held = _queue.setdefault(sid, [])
+        if len(held) >= MAX_QUEUED:
+            continue
+        top = max(top, qid)
+        held.append({
+            "qid": qid, "sid": sid, "prompt": prompt[:MAX_PROMPT],
+            "user": str(q.get("user") or "?")[:64],
+            "model": str(q.get("model") or "")[:40],
+            "effort": str(q.get("effort") or "")[:16],
+            "mode": str(q.get("mode") or "")[:32],
+            "agent": str(q.get("agent") or "")[:64],
+            "queued": int(q.get("queued") or time.time()),
+        })
+    _queue_seq[0] = top
+
+
+def _public_q(q):
+    return {"qid": q["qid"], "prompt": q["prompt"][:400], "user": q["user"],
+            "queued": q["queued"], "model": q["model"], "effort": q["effort"],
+            "mode": q["mode"], "agent": q["agent"]}
+
+
+def queued_for(sid):
+    """Follow-ups waiting on one conversation, in the order they will be sent."""
+    with _queue_lock:
+        return [_public_q(q) for q in (_queue.get(sid) or [])]
+
+
+def queue_follow_up(user, sid, prompt, model=None, effort=None, mode=None,
+                    agent=None):
+    """Hold a follow-up until `sid` is free. Returns (record, error_message)."""
+    prompt, err = _validate_prompt(prompt)
+    if err:
+        return None, err
+    if not SID_OK.match(sid or ""):
+        return None, "bad session id"
+    if not session_path(sid):
+        return None, "no such session"
+    if sid in foreign_live_sids():
+        return None, ("that conversation is open in a terminal right now - "
+                      "start a new conversation instead")
+    err = _validate_opts(model, effort, mode, agent)
+    if err:
+        return None, err
+    with _queue_lock:
+        if len(_queue.get(sid) or []) >= MAX_QUEUED:
+            return None, (f"{MAX_QUEUED} follow-ups are already waiting on this "
+                          "conversation")
+        _queue_seq[0] += 1
+        rec = {"qid": _queue_seq[0], "sid": sid, "prompt": prompt, "user": user,
+               "model": model or "", "effort": effort or "", "mode": mode or "",
+               "agent": agent or "", "queued": int(time.time())}
+        _queue.setdefault(sid, []).append(rec)
+        pos = len(_queue[sid])
+        _queue_save()
+    _audit(user, f"CLAUDE QUEUE sid={sid} pos={pos} prompt={prompt[:300]!r}")
+    _ensure_sweeper()
+    return _public_q(rec), None
+
+
+def _drop(sid, qid):
+    """Remove one follow-up. Caller holds _queue_lock."""
+    held = _queue.get(sid) or []
+    _queue[sid] = [q for q in held if q["qid"] != qid]
+    if not _queue[sid]:
+        _queue.pop(sid, None)
+
+
+def unqueue(user, sid, qid):
+    """Cancel one waiting follow-up. Returns an error message, or None."""
+    if not SID_OK.match(sid or ""):
+        return "bad session id"
+    with _queue_lock:
+        held = _queue.get(sid) or []
+        if not any(q["qid"] == qid for q in held):
+            return "no such queued message"
+        _drop(sid, qid)
+        _queue_save()
+    _audit(user, f"CLAUDE UNQUEUE sid={sid} qid={qid}")
+    return None
+
+
+def clear_queue(user, sid, why="stopped"):
+    """Drop every follow-up waiting on a conversation. Returns how many went."""
+    if not sid:
+        return 0
+    with _queue_lock:
+        held = _queue.pop(sid, [])
+        if held:
+            _queue_save()
+    if held:
+        _audit(user, f"CLAUDE QUEUE CLEARED sid={sid} dropped={len(held)} ({why})")
+    return len(held)
+
+
+def _drain(sid):
+    """Send the next follow-up for a conversation that has gone idle."""
+    with _queue_lock:
+        held = _queue.get(sid) or []
+        if not held:
+            return
+        rec = dict(held[0])
+    if sid in live_sids():
+        return                             # still busy - try again next sweep
+    r, err = start_run(rec["user"], rec["prompt"], sid,
+                       rec["model"] or None, rec["effort"] or None,
+                       rec["mode"] or None, rec["agent"] or None)
+    if not r and any(t in (err or "") for t in TRANSIENT_REFUSALS):
+        return
+    with _queue_lock:
+        _drop(sid, rec["qid"])
+        _queue_save()
+    if r:
+        _audit(rec["user"], f"CLAUDE QUEUE SENT sid={sid} run={r['id']}")
+    else:
+        _audit(rec["user"], f"CLAUDE QUEUE DROPPED sid={sid} qid={rec['qid']}: {err}")
+
+
+def _sweep():
+    """Drain conversations that have finished, until nothing is waiting.
+
+    Polling rather than hooking the end of a run: a run orphaned by a dashboard
+    restart has no reader thread left to hook, and systemd is the authority on
+    what is still in flight either way.
+    """
+    while True:
+        time.sleep(QUEUE_SWEEP)
+        try:
+            with _queue_lock:
+                sids = list(_queue)
+            if not sids:
+                continue
+            busy = live_sids()
+            for sid in sids:
+                if sid not in busy:
+                    _drain(sid)
+        except Exception:
+            pass
+
+
+def _ensure_sweeper():
+    with _queue_lock:
+        if _sweeper[0] and _sweeper[0].is_alive():
+            return
+        t = threading.Thread(target=_sweep, daemon=True)
+        _sweeper[0] = t
+    t.start()
+
+
+_queue_load()
+if _queue:
+    # Something was still waiting when the dashboard last stopped.
+    _ensure_sweeper()
 
 
 # ----------------------------------------------------------------------- page
@@ -953,6 +1210,18 @@ CSS = """
 .out.err{border-left-color:var(--bad)}
 .out.hid{display:none}
 #composer{margin-top:10px;display:flex;flex-direction:column;gap:8px}
+/* Messages waiting on the run in flight. Dashed, and dimmer than a sent one,
+   so a queued message never reads as something Claude has already been told. */
+.qmsg{display:flex;gap:8px;align-items:flex-start;font-size:13px;
+  background:color-mix(in srgb,var(--accent) 7%,transparent);
+  border:1px dashed color-mix(in srgb,var(--accent) 40%,transparent);
+  border-radius:8px;padding:7px 10px}
+.qmsg .qt{flex:1;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted)}
+.qmsg .qn{font-size:11px;text-transform:uppercase;letter-spacing:.06em;
+  color:var(--muted);flex:none;padding-top:2px}
+.qmsg .qx{background:none;border:0;color:var(--muted);cursor:pointer;font:inherit;
+  font-size:15px;line-height:1;padding:0 2px;flex:none}
+.qmsg .qx:hover{color:var(--bad)}
 #prompt{width:100%;min-height:78px;padding:10px 12px;border:1px solid var(--line);
   border-radius:8px;background:var(--card);color:var(--fg);font:inherit;resize:vertical}
 #prompt:focus{outline:2px solid var(--accent);outline-offset:1px}
@@ -1072,6 +1341,7 @@ it makes are written to the dashboard audit log.</p>
   <div>
     <div id="stream"></div>
     <div id="composer">
+      <div id="queued"></div>
       <textarea id="prompt" placeholder="Ask Claude to do something on this host.
 Ctrl+Enter to send."></textarea>
       <div class="ctrls">
@@ -1118,6 +1388,7 @@ let running=false;       // is the selected session running
 let runId=null;          // run id for the selected session
 let busy=false;          // a send is in flight
 let timer=null;
+let queued=[];           // follow-ups waiting on the selected session
 const elsewhere=new Set();  // sessions a terminal Claude currently holds open
 
 const $=id=>document.getElementById(id);
@@ -1204,6 +1475,7 @@ async function loadTranscript(reset){
   if(d.events&&d.events.length){render(d.events,!reset&&shown>0);shown=d.total;}
   else if(reset){render([],false);shown=d.total||0;}
   $('stopbtn').style.display=running?'':'none';
+  queued=d.queued||[]; renderQueue();
   if(d.run){
     const r=d.run;
     let t='run #'+r.id+' '+r.state+' &middot; '+r.tools+' tool call'+(r.tools===1?'':'s');
@@ -1216,7 +1488,7 @@ async function loadTranscript(reset){
 }
 
 function selectSession(sid){
-  current=sid; shown=0; running=false;
+  current=sid; shown=0; running=false; queued=[]; renderQueue();
   document.querySelectorAll('.cs').forEach(b=>b.classList.toggle('on',b.dataset.id===sid));
   note(sid?'':'new conversation');
   setPick(); setSide(false);
@@ -1250,6 +1522,34 @@ async function refresh(){
   setPick();
   // A run started elsewhere (or the one we just sent) should keep the view live.
   if(current&&d.sessions.some(s=>s.id===current&&s.running))running=true;
+  renderQueue();
+}
+
+// A run is one-shot and takes no stdin, so a message typed mid-run is held and
+// sent when the conversation frees up. Showing it, with a way to take it back,
+// is what stops "queued" from feeling like "swallowed".
+function renderQueue(){
+  const box=$('queued');
+  box.innerHTML=queued.map((q,i)=>
+    '<div class="qmsg"><span class="qn">'+(i?'then':'next')+'</span>'
+    +'<span class="qt">'+esc(q.prompt)+'</span>'
+    +'<button class="qx" data-qid="'+q.qid+'" title="cancel">&times;</button></div>'
+  ).join('');
+  box.querySelectorAll('.qx').forEach(b=>{
+    b.onclick=()=>cancelQueued(Number(b.dataset.qid));});
+  // Send becomes Queue while the conversation is busy, so the button says what
+  // pressing it will actually do.
+  $('sendbtn').textContent=(current&&running)?'Queue':'Send';
+}
+
+async function cancelQueued(qid){
+  try{
+    const d=await (await fetch('/api/claude/unqueue',{method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({sid:current,qid:qid})})).json();
+    if(d.error){note(d.error,true);return;}
+    queued=d.queued||[];renderQueue();note('follow-up cancelled');
+  }catch(e){note('request failed',true);}
 }
 
 async function send(){
@@ -1259,18 +1559,26 @@ async function send(){
     note('that conversation is open in a terminal - start a new one',true);
     return;
   }
-  busy=true;$('sendbtn').disabled=true;note('starting...');
+  const holding=!!(current&&running);
+  busy=true;$('sendbtn').disabled=true;note(holding?'queueing...':'starting...');
   let d;
   try{
     d=await (await fetch('/api/claude/run',{method:'POST',
       headers:{'Content-Type':'application/json'},
-      body:JSON.stringify({prompt:p,resume:current,model:$('csel').value,
+      body:JSON.stringify({prompt:p,resume:current,queue:true,
+        model:$('csel').value,
         effort:$('effortsel').value,mode:$('modesel').value,
         agent:$('agentsel').value})})).json();
   }catch(e){note('request failed',true);busy=false;$('sendbtn').disabled=false;return;}
   busy=false;$('sendbtn').disabled=false;
   if(d.error){note(d.error,true);return;}
   $('prompt').value='';
+  if(d.queued){
+    // Held behind the run in flight; the poll below will show it going out.
+    queued.push(d.queued);renderQueue();
+    note('queued - it goes out when this run finishes');
+    return;
+  }
   note('running');
   if(d.session_id!==current){current=d.session_id;shown=0;}
   running=true;
@@ -1461,13 +1769,15 @@ def handle_get(h, path, qs):
         run = _run_public(max(mine, key=lambda r: r["id"])) if mine else None
     running = bool(run and run["state"] == "running") or sid in live_sids()
     _json(h, {"events": events[since:], "total": len(events),
-              "running": running, "run": run, "sid": sid})
+              "running": running, "run": run, "sid": sid,
+              "queued": queued_for(sid)})
     return True
 
 
 def handle_post(h, path):
     """Handle a Claude POST. Returns True when it took the request."""
-    if path not in ("/api/claude/run", "/api/claude/stop"):
+    if path not in ("/api/claude/run", "/api/claude/stop",
+                    "/api/claude/unqueue"):
         return False
     if not h.session_ok():
         _json(h, {"error": "unauthenticated"}, 401)
@@ -1487,15 +1797,41 @@ def handle_post(h, path):
         if resume and not SID_OK.match(resume):
             _json(h, {"error": "bad session id"}, 400)
             return True
+        model = (body.get("model") or "").strip() or None
+        effort = (body.get("effort") or "").strip() or None
+        mode = (body.get("mode") or "").strip() or None
+        agent = (body.get("agent") or "").strip() or None
+        # "queue" means send it now if the conversation is free, otherwise hold
+        # it - so hitting send just as a run ends does the obvious thing rather
+        # than erroring on a race.
+        if resume and body.get("queue") and resume in live_sids():
+            q, err = queue_follow_up(user, resume, body.get("prompt") or "",
+                                     model, effort, mode, agent)
+            if err:
+                _json(h, {"error": err}, 400)
+                return True
+            _json(h, {"ok": True, "queued": q, "session_id": resume})
+            return True
         r, err = start_run(user, body.get("prompt") or "", resume,
-                           (body.get("model") or "").strip() or None,
-                           (body.get("effort") or "").strip() or None,
-                           (body.get("mode") or "").strip() or None,
-                           (body.get("agent") or "").strip() or None)
+                           model, effort, mode, agent)
         if err:
             _json(h, {"error": err}, 400)
             return True
         _json(h, {"ok": True, "id": r["id"], "session_id": r["sid"]})
+        return True
+
+    if path == "/api/claude/unqueue":
+        sid = (body.get("sid") or "").strip()
+        try:
+            qid = int(body.get("qid"))
+        except (TypeError, ValueError):
+            _json(h, {"error": "bad id"}, 400)
+            return True
+        err = unqueue(user, sid, qid)
+        if err:
+            _json(h, {"error": err}, 400)
+            return True
+        _json(h, {"ok": True, "queued": queued_for(sid)})
         return True
 
     # /api/claude/stop
