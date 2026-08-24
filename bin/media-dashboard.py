@@ -22,6 +22,9 @@ import time
 sys.path.insert(0, "/usr/local/lib/mdash")
 import mdash_site as site                                # noqa: E402
 import mdash_fleet as fleet                              # noqa: E402
+# Only for jellyfin_key(): user sync owns the config the API key is stored in,
+# and this file needs the same key to read the library.
+import mdash_usersync as usersync                        # noqa: E402
 
 OUT_DIR = "/var/www/dashboard"
 OUT_FILE = os.path.join(OUT_DIR, "index.html")
@@ -191,9 +194,6 @@ def media_disks():
     return rows
 
 
-JELLYFIN_KEY_FILE = "/root/.jellyfin-key"
-
-
 def jellyfin_base():
     """Where Jellyfin answers on this host, or '' if it does not run here."""
     return site.base_url("Jellyfin")
@@ -204,11 +204,7 @@ def recently_added(limit=18):
     base = jellyfin_base()
     if not base:
         return []
-    try:
-        with open(JELLYFIN_KEY_FILE) as f:
-            key = f.read().strip()
-    except Exception:
-        return []
+    key = usersync.jellyfin_key()
     if not key:
         return []
     users = curl_json(f"{base}/Users", headers=f"X-Emby-Token: {key}")
@@ -566,11 +562,7 @@ def _service_volumes(keys):
             use.setdefault(svc, []).append((path, role))
 
     # Jellyfin: every library location it has been given.
-    try:
-        with open(JELLYFIN_KEY_FILE) as f:
-            jk = f.read().strip()
-    except Exception:
-        jk = ""
+    jk = usersync.jellyfin_key()
     if jk:
         for lib in curl_json(f"{jellyfin_base()}/Library/VirtualFolders",
                              headers=f"X-Emby-Token: {jk}") or []:

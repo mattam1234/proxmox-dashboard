@@ -109,9 +109,6 @@ def ensure_cred_file():
         return False
 COOKIE = "mdsession"
 
-JELLYFIN_KEY_FILE = "/root/.jellyfin-key"
-
-
 def qbit_base():
     return site.base_url("qBittorrent")
 
@@ -279,11 +276,7 @@ _jf_server = None
 
 def _jf_get(path, timeout=20):
     """GET a Jellyfin API path with the server's key. None on any failure."""
-    try:
-        with open(JELLYFIN_KEY_FILE) as f:
-            key = f.read().strip()
-    except Exception:
-        return None
+    key = mdash_usersync.jellyfin_key()
     if not key:
         return None
     try:
@@ -1335,7 +1328,7 @@ JOB_ACTIONS = {"update.docker", "update.apt", "update.arr", "update.host",
                "deploy.script", "deploy.compose", "catalog.refresh",
                "service.systemd", "service.docker", "service.ct",
                "tunnel.ingress", "pkg.install", "pkg.remove", "pkg.refresh",
-               "template.download"}
+               "template.download", "postinstall.run"}
 
 SOURCES_FILE = "/etc/media-dashboard/sources.json"
 
@@ -4092,8 +4085,7 @@ class Handler(BaseHTTPRequestHandler):
             if not item.isalnum():
                 return self.send_body(b"", 400, "image/jpeg")
             try:
-                with open(JELLYFIN_KEY_FILE) as f:
-                    key = f.read().strip()
+                key = mdash_usersync.jellyfin_key()
                 r = subprocess.run(
                     ["curl", "-sf", "--max-time", "10",
                      "-H", f"X-Emby-Token: {key}",

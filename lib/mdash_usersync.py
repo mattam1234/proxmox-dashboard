@@ -287,6 +287,29 @@ class Adapter:
         return None
 
 
+def _key_file():
+    """The drop-in key file, or '' when it is not there."""
+    try:
+        with open(JELLYFIN_KEY_FILE) as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def jellyfin_key():
+    """The Jellyfin API key, wherever it was configured.
+
+    The key the admin typed into this page wins; the drop-in file is the
+    fallback for a host provisioned before there was a page to type it into.
+
+    Public because the catalog and the collector need the same answer. They
+    used to read the file alone, so a key that had only ever been entered here
+    left them reporting Jellyfin as unreachable while user sync worked fine.
+    """
+    cfg = load_conf()["services"].get("jellyfin") or {}
+    return (cfg.get("api_key") or "").strip() or _key_file()
+
+
 class Jellyfin(Adapter):
     KEY, LABEL = "jellyfin", "Jellyfin"
     NEEDS = ("api_key",)
@@ -295,14 +318,7 @@ class Jellyfin(Adapter):
     NOTE = "Films, series and live TV. Jellyseerr rides on these accounts."
 
     def _key(self):
-        k = (self.cfg.get("api_key") or "").strip()
-        if k:
-            return k
-        try:
-            with open(JELLYFIN_KEY_FILE) as f:
-                return f.read().strip()
-        except Exception:
-            return ""
+        return (self.cfg.get("api_key") or "").strip() or _key_file()
 
     def ready(self):
         if not self._key():
