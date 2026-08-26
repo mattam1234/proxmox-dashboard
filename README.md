@@ -93,8 +93,64 @@ no database, no container.
 | **Files** | Browse and download from the storage this host shares into its guests |
 | **Users / User sync** | One account list, provisioned out to Jellyfin, Jellyseerr, Grafana, Immich and others |
 | **Credentials** | A small store for your own logins — add, edit, reveal, copy — grouped by category and searchable |
+| **Dashboards** | Other web UIs plugged into this one — embedded, or served through it so they need no public URL at all |
 | **Routing** | Read and edit Cloudflare Tunnel routes, with each route shown as the service it publishes |
 | **Terminal / Claude / Usage** | Admin tmux terminal, an assistant pane, and resource history |
+
+### Reaching a service you have not published
+
+An add-on normally points your *browser* at a service, which means it needs an
+address your browser can route — a port forward, or a public hostname. Plenty
+of things do not want either.
+
+Switch an add-on to **Proxy** and the dashboard fetches it for you instead,
+from its address on the internal network, and serves it at `/x/<add-on>/` on
+the dashboard's own origin. That gets you four things at once:
+
+- **No public URL and no port forward.** Anything the host can reach becomes
+  reachable through a page you are already signed in to. Services with neither
+  a forward nor a hostname are now offered as add-on suggestions, because for
+  the first time there is a way to open them.
+- **It embeds.** `X-Frame-Options` is stripped and `frame-ancestors` relaxed to
+  `'self'` on the way past, and same-origin is now true rather than wishful —
+  so the ones that used to bounce you into a new tab open in place.
+- **One URL everywhere.** It is a path, so the LAN and the tunnel get the same
+  one, and an https dashboard embedding an http service stops being a problem.
+- **Per-add-on visibility still applies**, and each app's cookies are scoped to
+  its own prefix so they cannot collide.
+
+Two things it changes, both surfaced in the UI before you switch it on:
+
+- Requests now arrive **from the host**, so any service that trusts the host's
+  address stops asking who you are. Proxying an add-on that everyone signed in
+  can see therefore has to be confirmed.
+- A proxied page runs **on this origin**. Its scripts cannot read your session
+  cookie, but they can call the dashboard's own API with it. Proxy services you
+  would trust with an admin session — normally exactly the ones on your own box.
+
+Websockets are tunnelled, so the live parts work — the upgrade is replayed
+upstream and the two ends then talk without the proxy interpreting a single
+frame, which is the only way not to break whatever extensions they negotiated.
+The `Origin` is checked first, the same guard the built-in terminal uses.
+
+**Apps that emit absolute URLs.** The dashboard does not rewrite HTML. Three
+things make that survivable, in order of preference:
+
+1. `X-Forwarded-Prefix` is sent, and apps that honour it need nothing else.
+2. Failing that, a request that lands at the origin root is recognised by its
+   referrer and redirected back under the right prefix — so the app works
+   as-is, at one extra round trip per stray URL. The check on enable tells you
+   which apps are in this case and how many references it found.
+3. Setting the app's own base path (Grafana `root_url` + `serve_from_sub_path`,
+   the *arr stack's `UrlBase`, Jellyfin's base URL) removes the redirects
+   entirely — but only do that if the app is not *also* published at the root
+   of a hostname, because it is the same setting and it cannot be both.
+
+One thing no amount of prefixing fixes: a proxied app whose own routes collide
+with the dashboard's (`/api/…`, `/files`, `/settings`, `/users`, `/login`) will
+lose those requests to the dashboard, because the dashboard's routes are
+matched first and the referrer fallback only ever rescues what would have been
+a 404. Apps in that position need option 1 or 3.
 
 ---
 
@@ -248,6 +304,16 @@ The login is session-cookie based with scrypt password hashes, per-IP lockout
 after repeated failures, and a forwarded-for header believed only from the
 tunnel connector's own address. Publishing any of this to the internet without
 an auth layer in front is your call, not the dashboard's.
+
+The add-on proxy sits behind that same session and adds no listener of its own —
+it answers on the port the dashboard was already on. It will only connect to
+private address space, checked when you enable an add-on and again on every
+request, against the address it actually connects to; it strips the session
+cookie before forwarding; and it refuses to proxy an everyone-visible add-on
+without an explicit confirmation, because proxying moves the request's apparent
+source to the host. Read [Reaching a service you have not
+published](#reaching-a-service-you-have-not-published) before turning it on for
+anything.
 
 ---
 

@@ -173,6 +173,19 @@ def clean(row, existing_ids=(), user="?"):
     if not URL_RE.match(out["probe_url"] or "http://x"):
         out["probe_url"] = ""
     out["frame"] = row.get("frame") if isinstance(row.get("frame"), dict) else {}
+
+    # Serving this add-on from our own origin instead of pointing the browser
+    # at it. The target is the service's internal address, so it is validated
+    # the same way as probe_url and then checked again at request time - see
+    # mdash_proxy.resolve, which refuses anything outside private space.
+    out["proxy_url"] = str(row.get("proxy_url") or "")
+    if not URL_RE.match(out["proxy_url"] or "http://x") or \
+            "{host}" in out["proxy_url"]:
+        out["proxy_url"] = ""
+    out["proxy"] = bool(row.get("proxy"))
+    out["proxy_ack"] = bool(row.get("proxy_ack"))
+    out["proxy_check"] = (row.get("proxy_check")
+                          if isinstance(row.get("proxy_check"), dict) else {})
     return out, None
 
 
@@ -322,23 +335,32 @@ def discover():
         public = (meta.get("Public") or "").strip()
         if public in ("-", "internal only", "tunnel", ""):
             public = ""
-        if not host_port and not public:
-            continue                       # nothing a browser could reach
+        # No forward and no public hostname used to mean "nothing a browser
+        # could reach", and the service was skipped. The proxy is precisely the
+        # answer to that: we can reach it on the internal bridge and hand it
+        # back on our own origin, so it becomes a suggestion that arrives with
+        # proxying already switched on.
+        internal_only = not host_port and not public
         label = n.get("label") or ""
         found.append({
             "id": re.sub(r"[^a-z0-9-]+", "-", label.lower()).strip("-")[:40],
             "name": label,
-            "url": f"http://{{host}}:{host_port}" if host_port
-                   else f"https://{public}",
+            "url": link if internal_only
+                   else (f"http://{{host}}:{host_port}" if host_port
+                         else f"https://{public}"),
             "url_remote": f"https://{public}" if public and host_port else "",
             "icon": n.get("icon") if n.get("icon") != "generic" else "",
             "probe_url": link,
+            "proxy_url": link,
+            "proxy": internal_only,
             "roles": "admin",
             "embed": "auto",
             "enabled": True,
             "note": "",
-            "where": ("LAN: port %s on this host" % host_port) if host_port
-                     else "through the Cloudflare tunnel only",
+            "where": "internal only - reachable through this dashboard's proxy"
+                     if internal_only
+                     else (("LAN: port %s on this host" % host_port) if host_port
+                           else "through the Cloudflare tunnel only"),
         })
 
     # The hypervisor's own UI is not a "service" in the collector's sense, but
@@ -346,6 +368,7 @@ def discover():
     found.append({
         "id": "proxmox", "name": "Proxmox VE", "url": "https://{host}:8006",
         "url_remote": "", "icon": "proxmox", "probe_url": "https://127.0.0.1:8006",
+        "proxy_url": "https://127.0.0.1:8006", "proxy": False,
         "roles": "admin", "embed": "auto", "enabled": True, "note": "",
         "where": "LAN: port 8006 on this host",
     })
@@ -408,7 +431,7 @@ function hostOf(u){return String(u).replace(/^https?:\\/\\//,'').split('/')[0];}
 // would work from here. {host} is the address this dashboard was reached on,
 // which is only a useful address for the add-on when the reader is on the LAN -
 // over the tunnel that hostname serves this dashboard and nothing else.
-function pick(a){
+function direct(a){
   var tpl=a.url||'', rem=a.url_remote||'';
   if(tpl.indexOf('{host}')>=0&&!ONLAN)return rem;
   var lan=tpl.replace('{host}',location.hostname);
@@ -418,9 +441,13 @@ function pick(a){
   if(location.protocol==='https:'&&lan.indexOf('http://')===0)return rem;
   return lan;
 }
+// A proxied add-on is served from this origin, so none of the above applies:
+// there is one URL, it is a path, and it works from wherever you are reading.
+function pick(a){return a.proxy_path||direct(a);}
 function framed(a){
   var u=pick(a);
   if(!u)return false;
+  if(a.proxy_path)return true;   // same origin now - nothing left to refuse it
   if(a.embed==='newtab')return false;
   if(a.embed==='iframe')return true;
   if((a.frame||{}).state==='no')return false;
@@ -442,8 +469,10 @@ function tile(a){
   var href=inline?('/addons/view?id='+encodeURIComponent(a.id)):u;
   var s='<a class="acard" href="'+esc(href)+'"'+(inline?'':' target="_blank" '
     +'rel="noopener"')+'>'+body
-    +'<div class="aw">'+esc(hostOf(u))+'</div>';
-  if(!inline)s+='<span class="at">opens in a new tab</span>';
+    +'<div class="aw">'+esc(a.proxy_path?hostOf(a.proxy_url||''):hostOf(u))
+    +'</div>';
+  if(a.proxy_path)s+='<span class="at">through this dashboard</span>';
+  else if(!inline)s+='<span class="at">opens in a new tab</span>';
   if(a.note)s+='<div class="aw" style="margin-top:5px">'+esc(a.note)+'</div>';
   return s+'</div></a>';
 }
@@ -478,7 +507,7 @@ var ID=__ID__, LIST=[], ONLAN=true;
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 function hostOf(u){return String(u).replace(/^https?:\\/\\//,'').split('/')[0];}
-function pick(a){
+function direct(a){
   var tpl=a.url||'', rem=a.url_remote||'';
   if(tpl.indexOf('{host}')>=0&&!ONLAN)return rem;
   var lan=tpl.replace('{host}',location.hostname);
@@ -487,6 +516,7 @@ function pick(a){
   if(location.protocol==='https:'&&lan.indexOf('http://')===0)return rem;
   return lan;
 }
+function pick(a){return a.proxy_path||direct(a);}
 function bar(cur){
   var s='<a href="/">&larr; Dashboard</a>';
   LIST.forEach(function(a){
@@ -496,7 +526,9 @@ function bar(cur){
   s+='<span class="sp"></span>'
     +'<button onclick="document.getElementById(\\'wrap\\').className='
     +'\\'aframe full\\'">Full screen</button>';
-  var u=pick(cur);
+  // Deliberately the un-proxied address: "open directly" that opened the proxy
+  // again would be a button that does nothing.
+  var u=direct(cur);
   if(u)s+='<a href="'+esc(u)+'" target="_blank" rel="noopener">Open directly</a>';
   document.getElementById('bar').innerHTML=s;
 }
@@ -518,6 +550,17 @@ fetch('/api/addons',{cache:'no-store'}).then(function(r){return r.json();})
   document.title=cur.name;
   bar(cur);
   var u=pick(cur);
+  if(cur.proxy_path){
+    // Same origin, one URL, no scheme to mismatch. None of the checks below
+    // can fail, and running them would only find the un-proxied address.
+    // The referrer has to survive here, unlike the direct case: it is what
+    // tells the dashboard which add-on an asset requested at the origin root
+    // belongs to. Same-origin only, so nothing leaves this box either way.
+    var f=document.getElementById('fr');
+    f.referrerPolicy='same-origin';
+    f.src=u;
+    return;
+  }
   if(!u){
     return blocked(cur,'This add-on is only addressable on the local network - '
       +'it points at a port on the Proxmox host, and you are not reading this '
@@ -562,11 +605,24 @@ gap:10px;margin-top:10px}
 </style>
 <div class="adm">
   <div class="warn-box"><b>Add-ons embed another site inside this page.</b><br>
-  Whatever you point one at is loaded by your browser with its own login and its
-  own cookies - this dashboard does not proxy it and cannot log you into it.
-  Dashboards that send <code>X-Frame-Options</code> or a
-  <code>frame-ancestors</code> policy cannot be embedded by anyone; those are
-  detected and get a tile that opens a tab instead.</div>
+  By default your browser loads it directly, with its own login and its own
+  cookies. That needs an address your browser can reach, and a service that
+  permits framing - ones that send <code>X-Frame-Options</code> or a
+  <code>frame-ancestors</code> policy cannot be embedded by anyone, so they get
+  a tile that opens a tab instead.<br>
+  <b>Proxy</b> serves the add-on from this dashboard's own address instead. It
+  embeds whatever it is pointed at, needs no port forward and no public
+  hostname, and works the same on the LAN and over the tunnel - so it is how
+  you reach something you deliberately have not published.</div>
+
+  <div class="warn-box"><b>Two things proxying changes.</b><br>
+  Requests reach the service from this host, so anything that trusts the host's
+  address stops asking who you are - on this box that is qBittorrent's
+  <code>AuthSubnetWhitelist</code>. Everyone the add-on is visible to inherits
+  that, which is why proxying an everyone-visible add-on has to be confirmed.<br>
+  And a proxied page runs on this origin: its scripts cannot read your session
+  cookie, but they can call this dashboard's API with it. Proxy services you
+  would trust with an admin session.</div>
 
   <div class="tablewrap" id="ad-list"></div>
 
@@ -590,9 +646,18 @@ gap:10px;margin-top:10px}
       <option value="auto">Embed if allowed</option>
       <option value="iframe">Always embed</option>
       <option value="newtab">Always a new tab</option></select></div>
+    <div><label>How to reach it</label><select id="ad-serve">
+      <option value="direct">Browser goes to it directly</option>
+      <option value="proxy">Serve it through this dashboard</option></select></div>
+    <div style="grid-column:span 2"><label>Internal address (proxy only)</label>
+      <input id="ad-proxyurl" placeholder="http://10.10.10.205:3000"></div>
     <div style="align-self:end"><button class="btn go" style="width:100%"
       onclick="ADDONS.add()">Add dashboard</button></div>
   </div>
+  <div class="sub" style="margin:0">The internal address is where <em>this
+  host</em> reaches the service - it has to be a private address, and it is the
+  one thing the proxy needs. Leave it blank to reuse the URL above when that is
+  already an internal one.</div>
   <div class="sub" style="margin:0">Use <code>{host}</code> where the address of
   this dashboard should go - it is filled in by the browser, so it keeps working
   when the uplink gets a different DHCP address.</div>
@@ -614,6 +679,25 @@ function frameCell(a){
     +esc(label)+'</span>';
 }
 
+// How this add-on reaches the reader, and whether that is going to work.
+// Proxied, framing is a settled question and the open one is whether the app
+// copes with being served under a path; direct, it is the other way round.
+function servedCell(a){
+  if(!a.proxy){
+    return '<span class="who">direct</span> '+frameCell(a)
+      +(a.fix?'<br><span class="who">'+esc(a.fix)+'</span>':'');
+  }
+  var c=a.proxy_check||{}, st=c.state||'unknown';
+  var cls={ok:'yes','via-redirect':'no',unreachable:'unreachable',
+           refused:'unreachable','no-target':'unreachable'}[st]||'';
+  var label={ok:'proxied, cleanly','via-redirect':'proxied, via redirects',
+             unreachable:'unreachable',refused:'refused',
+             'no-target':'no target',unknown:'unconfirmed'}[st]||st;
+  return '<span class="fr '+esc(cls)+'" title="'+esc(c.why||'')+'">'
+    +esc(label)+'</span>'
+    +(st!=='ok'&&c.why?'<br><span class="who">'+esc(c.why)+'</span>':'');
+}
+
 function list(){
   var el=document.getElementById('ad-list');
   if(!ST.addons.length){
@@ -621,21 +705,25 @@ function list(){
     return;
   }
   var s='<table class="resp"><tr class="hd"><th>Dashboard</th><th>Address</th>'
-    +'<th>Visible to</th><th>Framing</th><th>State</th><th></th></tr>';
+    +'<th>Visible to</th><th>Served</th><th>State</th><th></th></tr>';
   ST.addons.forEach(function(a){
     s+='<tr><td><b>'+esc(a.name)+'</b></td>'
       +'<td class="ver" data-label="Address">'+esc(a.url)
       +(a.url_remote?'<br><span class="who">off-LAN: '+esc(a.url_remote)
+        +'</span>':'')
+      +(a.proxy?'<br><span class="who">proxied to '+esc(a.proxy_url||'')
         +'</span>':'')+'</td>'
       +'<td data-label="Visible to">'+(a.roles==='all'?'everyone':'admins')+'</td>'
-      +'<td data-label="Framing">'+frameCell(a)
-      +(a.fix?'<br><span class="who">'+esc(a.fix)+'</span>':'')+'</td>'
+      +'<td data-label="Served">'+servedCell(a)+'</td>'
       +'<td data-label="State">'+(a.enabled
         ?'<span class="st done">on</span>':'<span class="st queued">off</span>')+'</td>'
       +'<td class="srcacts">'
       +'<button class="btn" onclick="ADDONS.op(\\'toggle\\','+jstr(a.id)+')">'
       +(a.enabled?'Disable':'Enable')+'</button>'
-      +'<button class="btn" onclick="ADDONS.op(\\'probe\\','+jstr(a.id)+')">Re-probe</button>'
+      +'<button class="btn" onclick="ADDONS.proxy('+jstr(a.id)+')">'
+      +(a.proxy?'Stop proxying':'Proxy')+'</button>'
+      +'<button class="btn" onclick="ADDONS.op('
+      +(a.proxy?'\\'proxycheck\\'':'\\'probe\\'')+','+jstr(a.id)+')">Re-check</button>'
       +'<button class="btn" onclick="ADDONS.op(\\'remove\\','+jstr(a.id)+')">Remove</button>'
       +'</td></tr>';
   });
@@ -659,18 +747,24 @@ function suggestions(){
     +'plugged in.</div>';
 }
 
-function post(body,ok){
+// Split in two because the proxy toggle needs to look at a refusal and offer
+// to confirm it, rather than just printing it and stopping.
+function req(body){
   msg('<div class="more">Working...</div>');
   return fetch('/api/addons',{method:'POST',
     headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
-    .then(function(r){return r.json();}).then(function(d){
-      if(d.error){msg('<div class="warn-box"><b>Refused.</b><br>'+esc(d.error)
-        +'</div>');return false;}
-      msg('<div class="more">'+esc(ok)+'</div>');
-      ST.addons=d.addons||[];ST.suggest=d.suggest||[];list();suggestions();
-      return true;
-    }).catch(function(e){msg('<div class="warn-box">Request failed: '+esc(e)
-      +'</div>');return false;});
+    .then(function(r){return r.json();})
+    .catch(function(e){return {error:'Request failed: '+e};});
+}
+function apply(d,ok){
+  if(d.error){msg('<div class="warn-box"><b>Refused.</b><br>'+esc(d.error)
+    +'</div>');return false;}
+  msg('<div class="more">'+esc(ok)+'</div>');
+  ST.addons=d.addons||[];ST.suggest=d.suggest||[];list();suggestions();
+  return true;
+}
+function post(body,ok){
+  return req(body).then(function(d){return apply(d,ok);});
 }
 
 window.ADDONS={
@@ -688,19 +782,38 @@ window.ADDONS={
       +'The service itself is not touched.'))return;
     post({action:act,id:id},act==='remove'?'Removed.':'Updated.');
   },
+  proxy:function(id){
+    var a=ST.addons.filter(function(x){return x.id===id;})[0]||{};
+    if(a.proxy){
+      post({action:'proxy',id:id},'No longer proxied - it points the browser '
+        +'at the service again.');
+      return;
+    }
+    req({action:'proxy',id:id}).then(function(d){
+      if(d.error&&d.confirm){
+        if(!confirm(d.error+'\\n\\nProxy it anyway?'))return apply(d,'');
+        return post({action:'proxy',id:id,ack:true},'Proxied.');
+      }
+      apply(d,'Proxied - it is served from this dashboard now.');
+    });
+  },
   add:function(){
     var name=document.getElementById('ad-name').value.trim();
     var url=document.getElementById('ad-url').value.trim();
     if(!name||!url){msg('<div class="warn-box">A name and a URL, at least.</div>');
       return;}
+    var proxied=document.getElementById('ad-serve').value==='proxy';
+    var purl=document.getElementById('ad-proxyurl').value.trim();
+    if(proxied&&!purl&&url.indexOf('{host}')<0)purl=url;
     post({action:'add',addon:{
       id:name.toLowerCase().replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,''),
       name:name,url:url,url_remote:document.getElementById('ad-remote').value.trim(),
       icon:document.getElementById('ad-icon').value.trim().toLowerCase(),
       roles:document.getElementById('ad-roles').value,
+      proxy:proxied,proxy_url:purl,
       embed:document.getElementById('ad-embed').value}},'Added.').then(function(ok){
-        if(ok)['ad-name','ad-url','ad-remote','ad-icon'].forEach(function(i){
-          document.getElementById(i).value='';});
+        if(ok)['ad-name','ad-url','ad-remote','ad-icon','ad-proxyurl']
+          .forEach(function(i){document.getElementById(i).value='';});
       });
   }
 };
@@ -754,9 +867,47 @@ def on_lan(h):
     return "." not in host or host.endswith(".local")
 
 
+def _proxy():
+    """Imported lazily: mdash_proxy reads add-ons, so importing it at module
+    level here would close the circle."""
+    import mdash_proxy
+    return mdash_proxy
+
+
+def _proxy_refusal(row):
+    """(why, is_confirmable) for proxying this add-on. why is '' if it may.
+
+    Two gates. The address has to be one we are willing to reach - private
+    space only, checked here and again on every request. And an add-on that
+    everyone signed in can see has to be acknowledged, because proxying moves
+    the request's apparent source to this host: any service that trusts the
+    host's address (qBittorrent's AuthSubnetWhitelist is the one on this box)
+    stops asking who you are, and the add-on's audience inherits that.
+    """
+    p = _proxy()
+    target = p.target_for(row)
+    if not target:
+        return ("this dashboard has no internal address to proxy to - add one "
+                "before turning the proxy on"), False
+    got, why = p.resolve(target)
+    if not got:
+        return why, False
+    if row.get("roles", "admin") == "all" and not row.get("proxy_ack"):
+        return ("this dashboard is visible to everyone signed in, and proxying "
+                "makes its requests come from this host - anything it trusts "
+                "the host's address for, every one of those users gets too. "
+                "Make it admins-only, or confirm you meant it."), True
+    return "", False
+
+
 def _decorate(rows):
     """Attach the known fix for a refusal, for the UI to show."""
     for r in rows:
+        # A proxied add-on is served from our own origin, so the framing verdict
+        # and the LAN/off-LAN URL juggling are both moot - the page just uses
+        # this path. Handed over rather than built in the browser so there is
+        # one spelling of it.
+        r["proxy_path"] = (_proxy().PREFIX + r["id"] + "/") if r.get("proxy") else ""
         if (r.get("frame") or {}).get("state") == "no":
             key = re.sub(r"[^a-z0-9]+", "", (r.get("icon") or r.get("name") or "")
                          .lower())
@@ -847,9 +998,15 @@ def handle_post(h, path):
             return True
         row["order"] = len(rows)
         row["frame"] = probe(row)
+        if row["proxy"]:
+            err, _ = _proxy_refusal(row)
+            if err:
+                row["proxy"] = False     # added anyway, just not proxied
+            else:
+                row["proxy_check"] = _proxy().check(row)
         rows.append(row)
         save(rows, user, f"add {row['id']} -> {row['url']}")
-    elif action in ("toggle", "remove", "probe"):
+    elif action in ("toggle", "remove", "probe", "proxy", "proxycheck"):
         aid = str(body.get("id") or "")
         row = next((r for r in rows if r.get("id") == aid), None)
         if not row:
@@ -859,6 +1016,20 @@ def handle_post(h, path):
             rows = [r for r in rows if r is not row]
         elif action == "toggle":
             row["enabled"] = not row.get("enabled", True)
+        elif action == "proxy":
+            if row.get("proxy"):
+                row["proxy"] = False
+                row["proxy_check"] = {}
+            else:
+                row["proxy_ack"] = bool(body.get("ack"))
+                err, confirmable = _proxy_refusal(row)
+                if err:
+                    _json(h, {"error": err, "confirm": confirmable}, 400)
+                    return True
+                row["proxy"] = True
+                row["proxy_check"] = _proxy().check(row)
+        elif action == "proxycheck":
+            row["proxy_check"] = _proxy().check(row)
         else:
             row["frame"] = probe(row)
         save(rows, user, f"{action} {aid}")

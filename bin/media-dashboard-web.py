@@ -44,6 +44,7 @@ import mdash_usage                                     # noqa: E402
 import mdash_tunnel                                    # noqa: E402
 import mdash_usersync                                  # noqa: E402
 import mdash_addons                                    # noqa: E402
+import mdash_proxy                                     # noqa: E402
 import mdash_packages                                  # noqa: E402
 import mdash_fleet                                     # noqa: E402
 import mdash_fleetui                                   # noqa: E402
@@ -3828,6 +3829,19 @@ class Handler(BaseHTTPRequestHandler):
                 'and the dashboard API key."}', 200, "application/json")
         return self.send_body(json.dumps(d), 200, "application/json")
 
+    # These exist only so a proxied add-on's own API works - nothing else in
+    # this dashboard answers anything but GET and POST, and anything that is
+    # not a /x/ route still gets told so.
+    def _proxy_only(self):
+        if mdash_proxy.handle_verb(self):
+            return
+        u = urlparse(self.path)
+        if self.session_ok() and mdash_proxy.handle_stray(self, u.path, u.query):
+            return
+        self.send_error(405, "Method Not Allowed")
+
+    do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _proxy_only
+
     def do_GET(self):
         u = urlparse(self.path)
         path, qs = u.path, u.query
@@ -3845,6 +3859,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_body('{"error":"unauthenticated"}', 401, "application/json")
             return self.redirect("/login")
 
+        # /x/<add-on>/... - an add-on served from our own origin. First because
+        # a proxied app fires a request per asset and this is the hot path.
+        # Checks the add-on's own role itself.
+        if mdash_proxy.handle_get(self, path, qs):
+            return
         # /tmux, /api/tmux, /tmux/ws and the xterm assets. Checks admin itself.
         if mdash_tmux.handle_get(self, path, qs):
             return
@@ -4105,10 +4124,20 @@ class Handler(BaseHTTPRequestHandler):
             if rows is None:
                 return self.send_body('{"error":"unreachable","items":[]}', 200, "application/json")
             return self.send_body(json.dumps({"items": rows}), 200, "application/json")
+        # Last: an asset a proxied add-on asked for at the origin root rather
+        # than under its own prefix. Only ever rescues a 404, never intercepts
+        # a route above.
+        if mdash_proxy.handle_stray(self, path, qs):
+            return
         return self.send_body("<h1>404</h1>", 404)
 
     def do_POST(self):
         p = urlparse(self.path).path
+        # /x/<add-on>/... Checks session and role itself, like every other
+        # branch here. First, because a proxied form post must not be mistaken
+        # for one of ours.
+        if mdash_proxy.handle_post(self, p):
+            return
         # /api/claude/run and /api/claude/stop. Checks session and admin
         # itself, like every other branch here.
         if mdash_claude.handle_post(self, p):
@@ -4518,6 +4547,12 @@ class Handler(BaseHTTPRequestHandler):
                 msg = "Unknown action."
             return self.redirect("/users?msg=" + quote(msg))
         if p != "/login":
+            # Same last resort as do_GET: a POST a proxied page aimed at the
+            # origin root. Session-checked, because everything above this
+            # either checked its own or is /login.
+            if self.session_ok() and mdash_proxy.handle_stray(
+                    self, p, urlparse(self.path).query):
+                return
             return self.send_body("<h1>404</h1>", 404)
         if self.locked():
             err = '<div class="err">Too many attempts. Try again in a few minutes.</div>'
