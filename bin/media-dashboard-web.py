@@ -172,15 +172,75 @@ def human(n):
         n /= 1024.0
 
 
-def qbit_downloads():
-    """Live torrent list. The host is subnet-whitelisted so no login is needed."""
+_qbit_session = {"cookie": ""}
+_qbit_lock = threading.Lock()
+
+
+def _qbit_login():
+    """A fresh qBittorrent session cookie, or "" when none can be had.
+
+    The WebUI has one account and no API-key concept, so a login is the only
+    way in. Subnet-whitelisting the host instead would be a mistake here:
+    cloudflared runs alongside this service, so anything trusted by address is
+    also trusted for every request arriving from the public tunnel.
+    """
+    user, pw = site.configured_login("qBittorrent")
+    base = qbit_base()
+    if not (user and base):
+        return ""
     try:
         out = subprocess.run(
-            ["curl", "-sf", "--max-time", "6",
-             f"{qbit_base()}/api/v2/torrents/info"],
+            ["curl", "-sf", "-i", "--max-time", "6",
+             "--data-urlencode", f"username={user}",
+             "--data-urlencode", f"password={pw}",
+             f"{base}/api/v2/auth/login"],
             capture_output=True, text=True, timeout=10)
-        data = json.loads(out.stdout) if out.returncode == 0 else []
     except Exception:
+        return ""
+    if out.returncode != 0 or "Ok." not in out.stdout:
+        return ""                        # wrong password, or a login ban
+    m = re.search(r"^set-cookie:\s*(SID=[^;\r\n]+)", out.stdout, re.I | re.M)
+    return m.group(1) if m else ""
+
+
+def _qbit_get(endpoint):
+    """GET a qBittorrent API path with a cached session. None on any failure.
+
+    The cookie is kept between requests because qBittorrent counts logins and
+    temporarily bans a client that repeats them. A session it has since
+    forgotten is indistinguishable from having none, so one retry with a fresh
+    login separates an expired cookie from a service that is actually down.
+    """
+    base = qbit_base()
+    if not base:
+        return None
+    for attempt in (0, 1):
+        with _qbit_lock:
+            sid = _qbit_session["cookie"]
+            if not sid or attempt:
+                sid = _qbit_login()
+                _qbit_session["cookie"] = sid
+        if not sid:
+            return None
+        try:
+            out = subprocess.run(
+                ["curl", "-sf", "--max-time", "6", "-H", f"Cookie: {sid}",
+                 f"{base}/api/v2/{endpoint}"],
+                capture_output=True, text=True, timeout=10)
+        except Exception:
+            return None
+        if out.returncode == 0:
+            try:
+                return json.loads(out.stdout)
+            except Exception:
+                return None
+    return None
+
+
+def qbit_downloads():
+    """Live torrent list, or None when qBittorrent cannot be read."""
+    data = _qbit_get("torrents/info")
+    if data is None:
         return None
     rows = []
     for t in data:

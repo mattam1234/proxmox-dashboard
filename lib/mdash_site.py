@@ -36,6 +36,7 @@ import subprocess
 
 CONF_FILE = "/etc/media-dashboard/site.json"          # admin overrides
 CACHE_FILE = "/var/lib/media-dashboard/site.json"     # detected facts
+KEYS_FILE = "/etc/media-dashboard/service-keys.json"  # admin-supplied API keys
 
 # Ports that are infrastructure rather than a service worth drawing, and
 # backing stores that are part of a stack rather than a service of their own.
@@ -1307,11 +1308,60 @@ def _threadfin_version(cid, container, key):
     return ver
 
 
+def configured_key(name):
+    """API key an admin recorded for a service this host cannot read itself.
+
+    Keyed by the same canonical name the APPS table uses, case-insensitively,
+    so `{"Radarr": "..."}` and `{"radarr": "..."}` both work.
+    """
+    if not name:
+        return ""
+    d = _read(KEYS_FILE)
+    if not isinstance(d, dict):
+        return ""
+    for k, v in d.items():
+        if k.lower() == name.lower() and isinstance(v, str) and v.strip():
+            return v.strip()
+    return ""
+
+
+def configured_login(name):
+    """Username and password an admin recorded for a service, or ("", "").
+
+    Not everything has an API key to find: qBittorrent's WebUI has a single
+    account and only a login endpoint, so the same file carries an object
+    rather than a string for those.
+    """
+    if not name:
+        return "", ""
+    d = _read(KEYS_FILE)
+    if not isinstance(d, dict):
+        return "", ""
+    for k, v in d.items():
+        if k.lower() != name.lower() or not isinstance(v, dict):
+            continue
+        u, p = v.get("username", ""), v.get("password", "")
+        if isinstance(u, str) and isinstance(p, str) and u and p:
+            return u.strip(), p
+    return "", ""
+
+
 def arr_key(svc):
-    """API key for an *arr app, read from the config.xml in its own container."""
-    meta = APPS.get(svc.get("name"), {})
+    """API key for an *arr app, read from the config.xml in its own container.
+
+    A service found through the tunnel has no container to enter - it may not
+    even be on this host - so an admin-supplied key is consulted first, and is
+    the only route to one running in a VM.
+    """
+    name = svc.get("name") or ""
+    key = configured_key(name)
+    if key:
+        return key
+    if not svc.get("cid"):
+        return ""
+    meta = APPS.get(name, {})
     cfg = (meta.get("version") or {}).get("config") \
-        or f"/var/lib/{svc['name'].lower()}/config.xml"
+        or f"/var/lib/{name.lower()}/config.xml"
     return run(f"pct exec {svc['cid']} -- grep -oP '(?<=<ApiKey>)[^<]+' {cfg} "
                f"2>/dev/null", timeout=10)
 
@@ -1344,12 +1394,12 @@ def probe_version(svc):
         v = _threadfin_version(svc["cid"], svc["container"], rec.get("cache", name))
         if v:
             return v
-    if rec.get("dpkg"):
+    if rec.get("dpkg") and svc.get("cid"):
         v = run(f"pct exec {svc['cid']} -- dpkg-query -W -f='${{Version}}' "
                 f"{rec['dpkg']}", timeout=10)
         if v:
             return v
-    if rec.get("exec"):
+    if rec.get("exec") and svc.get("cid"):
         out = run(f"pct exec {svc['cid']} -- {rec['exec']}", timeout=15)
         m = re.search(rec.get("re", r"(\d[\d.]*)"), out)
         if m:
