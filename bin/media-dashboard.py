@@ -690,7 +690,7 @@ def topology(h, cts, svcs, disks):
                ["Transport", "Cloudflare Tunnel (outbound only)"]])
 
     # --- the host ---------------------------------------------------------
-    gpu = h["gpus"][0] if h.get("gpus") else None
+    gpus = h.get("gpus") or []
     # The host's "update" is apt's pending package count, not a version compare,
     # so it gets the same badge but keeps its own wording.
     pending = h.get("pending_updates", 0)
@@ -706,8 +706,12 @@ def topology(h, cts, svcs, disks):
         updates.append({"id": "host", "name": f"{hostname} (apt)",
                         "detail": f"{pending} package{'s' if pending != 1 else ''} pending",
                         "url": None})
-    if gpu:
-        node(id="gpu", kind="gpu", label=gpu["name"], sub=f"driver {gpu['driver']}",
+    # One node per card; the first keeps the bare "gpu" id it always had.
+    gpu_ids = ["gpu" if i == 0 else f"gpu{i}" for i in range(len(gpus))]
+    for i, gpu in enumerate(gpus):
+        sub = f"driver {gpu['driver']}"
+        node(id=gpu_ids[i], kind="gpu", label=gpu["name"],
+             sub=f"GPU {i} · {sub}" if len(gpus) > 1 else sub,
              zone="edge", status="ok", icon="nvidia",
              meta=[["Temp", f"{gpu['temp']} C"], ["Utilisation", f"{gpu['util']} %"],
                    ["VRAM", f"{gpu['mem_used']} / {gpu['mem_total']} MiB"]])
@@ -803,8 +807,8 @@ def topology(h, cts, svcs, disks):
 
     edges.append({"from": "internet", "to": "svc:cloudflared", "kind": "tunnel",
                   "label": "outbound tunnel"})
-    if gpu:
-        edges.append({"from": "gpu", "to": "svc:Jellyfin", "kind": "gpu",
+    for gid in gpu_ids:
+        edges.append({"from": gid, "to": "svc:Jellyfin", "kind": "gpu",
                       "label": "NVENC transcode"})
 
     # --- volumes and the disks under them ---------------------------------
