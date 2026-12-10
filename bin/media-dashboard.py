@@ -174,24 +174,60 @@ def media_disks():
     globs = " ".join(f"{r}/*" for r in roots)
     out = run(f"df -B1 --output=source,target,size,used,avail,pcent {globs} "
               f"2>/dev/null | tail -n +2")
+
+    smart_cache = {}
+
+    def smart(disk):
+        """(health, [warnings]) for one physical disk, queried once per run."""
+        if disk not in smart_cache:
+            h = run(f"smartctl -H /dev/{disk} 2>/dev/null | grep -iE 'overall-health|SMART Health' "
+                    f"| awk -F: '{{print $2}}'", timeout=20).strip()
+            attrs = run(f"smartctl -A /dev/{disk} 2>/dev/null", timeout=20)
+            w = []
+            for attr, label in (("Reallocated_Sector_Ct", "realloc"),
+                                ("Current_Pending_Sector", "pending")):
+                m = re.search(rf"^\s*\d+\s+{attr}\s+(?:\S+\s+){{7}}(\d+)", attrs, re.M)
+                if m and int(m.group(1)) > 0:
+                    w.append(f"{m.group(1)} {label}")
+            smart_cache[disk] = (h, w)
+        return smart_cache[disk]
+
+    pools = None
     for line in out.splitlines():
         p = line.split()
         if len(p) < 6:
             continue
         dev = p[0]
-        base = re.sub(r"\d+$", "", dev.replace("/dev/", ""))
-        health = run(f"smartctl -H /dev/{base} 2>/dev/null | grep -iE 'overall-health|SMART Health' "
-                     f"| awk -F: '{{print $2}}'", timeout=20).strip()
-        realloc = run(f"smartctl -A /dev/{base} 2>/dev/null | awk '/Reallocated_Sector_Ct/{{print $10}}'", timeout=20).strip()
-        pending = run(f"smartctl -A /dev/{base} 2>/dev/null | awk '/Current_Pending_Sector/{{print $10}}'", timeout=20).strip()
-        warn = []
-        if realloc.isdigit() and int(realloc) > 0:
-            warn.append(f"{realloc} realloc")
-        if pending.isdigit() and int(pending) > 0:
-            warn.append(f"{pending} pending")
+        if dev.startswith("/dev/"):
+            members = [_base_disk(dev) or re.sub(r"\d+$", "", dev[5:])]
+        else:
+            # A ZFS dataset ("tank/movies1"): its health is that of every disk
+            # in the pool it lives on.
+            if pools is None:
+                pools = _zpools()
+            pool = pools.get(dev.split("/")[0], {})
+            members = []
+            for v in pool.get("vdevs", []):
+                for path, _st in v["devs"]:
+                    b = _base_disk(path)
+                    if b and b not in members:
+                        members.append(b)
+        results = [(d, *smart(d)) for d in members]
+        healths = [h for _d, h, _w in results if h]
+        if not healths:
+            health = "?"
+        elif len(results) == 1:
+            health = healths[0]
+        else:
+            bad = [d for d, h, _w in results if h and h.upper() != "PASSED"]
+            unknown = [d for d, h, _w in results if not h]
+            health = (f"PASSED ({len(results)} disks)" if not bad and not unknown
+                      else "; ".join([f"{d}: FAILED" for d in bad] + [f"{d}: ?" for d in unknown]))
+        warn = [(f"{d} " if len(results) > 1 else "") + x
+                for d, _h, ws in results for x in ws]
         rows.append({"dev": dev, "mount": os.path.basename(p[1].rstrip("/")),
                      "size": human(p[2]), "used": human(p[3]), "avail": human(p[4]),
-                     "pct": int(p[5].rstrip("%")), "health": health or "?",
+                     "pct": int(p[5].rstrip("%")), "health": health,
                      "warn": ", ".join(warn)})
     return rows
 
@@ -1536,7 +1572,7 @@ def render(h, cts, svcs, disks, latest):
                  '<tr class="hd"><th>Media disk</th><th>Device</th><th>Used</th><th>Free</th>'
                  '<th>Full</th><th>SMART</th></tr>')
         for d in disks:
-            hcls = "ok" if d["health"].upper() == "PASSED" and not d["warn"] else "bad"
+            hcls = "ok" if d["health"].upper().startswith("PASSED") and not d["warn"] else "bad"
             hlabel = d["health"] + (f' — {d["warn"]}' if d["warn"] else "")
             pcls = "bad" if d["pct"] >= 90 else ("warn" if d["pct"] >= 75 else "")
             p.append(f'<tr><td><b>{html.escape(d["mount"])}</b></td>'
