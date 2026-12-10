@@ -1147,6 +1147,40 @@ def bulk_roots():
     return storage_info().get("bulk_roots", [])
 
 
+NETFS = {"cifs", "smb3", "nfs", "nfs4", "fuse.sshfs"}
+
+
+def remote_roots():
+    """Network shares mounted on this host (or declared in fstab), as extra
+    places the file manager can browse and copy *from*.
+
+    Read live rather than from the site cache: a share that was down at boot
+    and comes back should be usable without waiting for the collector. fstab
+    entries count even while unmounted, so the folder stays visible and a
+    transfer from it can mount it on demand. Proxmox's own storage mounts
+    (/mnt/pve/...) are left out - they hold backups and images, and the file
+    manager is also open to non-admin accounts.
+    """
+    found = []
+    for src in ("/etc/fstab", "/proc/mounts"):
+        try:
+            with open(src) as f:
+                lines = f.read().splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            p = line.split()
+            if len(p) < 3 or p[0].startswith("#") or p[2] not in NETFS:
+                continue
+            mp = p[1].replace("\\040", " ")
+            if mp.startswith("/mnt/pve/") or mp in found or not os.path.isdir(mp):
+                continue
+            found.append(mp)
+    inside = [r for r in [shared_root()] + bulk_roots() if r]
+    return [m for m in found
+            if not any(m == r or m.startswith(r + os.sep) for r in inside)]
+
+
 def trusted_proxies():
     """Guests allowed to set forwarded-for headers - only the tunnel connector.
 

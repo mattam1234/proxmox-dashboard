@@ -579,6 +579,21 @@ def act_service_systemd(p):
     ]
 
 
+_TRANSFER_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+
+
+def _transfer(op):
+    """Background transfers (media-dashboard-transfer). The web side only
+    names an id; the spec it wrote is re-validated against the storage roots
+    by the transfer tool itself before anything runs as root."""
+    def act(p):
+        tid = str(p.get("id") or "")
+        if not _TRANSFER_ID.match(tid):
+            raise ValueError("invalid transfer id")
+        return [(op, f"/usr/local/bin/media-dashboard-transfer {op} {sh(tid)}")]
+    return act
+
+
 def act_service_docker(p):
     cid = need_ct(p)
     d = need_dir(cid, p)
@@ -1583,6 +1598,11 @@ ACTIONS = {
     "deploy.script":  act_deploy_script,
     "deploy.compose": act_deploy_compose,
     "postinstall.run": act_postinstall,
+    "transfer.start":   _transfer("start"),
+    "transfer.pause":   _transfer("pause"),
+    "transfer.resume":  _transfer("resume"),
+    "transfer.cancel":  _transfer("cancel"),
+    "transfer.dismiss": _transfer("dismiss"),
 }
 
 

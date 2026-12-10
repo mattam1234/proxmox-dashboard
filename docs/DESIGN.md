@@ -188,8 +188,54 @@ are resolved server-side from detected facts rather than accepted from the
 browser: a client posts a service *name*, never a container, package, unit or
 directory.
 
+## How storage is routed in the topology
+
+Every link from a guest to a byte on disk is probed, never assumed:
+guest → volume (the `mpN` bind) → what backs it → disk.
+
+- **ZFS**: a dataset's source is the pool's name, not a block device, so the
+  pool gets its own node (layout, health, fill, last scrub). It links to each
+  member disk, labelled with its vdev (`raidz1-0: sdd1`), from `zpool status -P -L`.
+- **Network shares** (NFS/CIFS from fstab, a Proxmox storage under `/mnt/pve`,
+  or mounted by hand) link to a node for the file server. That node holds the
+  route the kernel would use *now* (`ip route get`: interface, source address,
+  gateway), plus whether the share port (445/2049) answers. A guest handed a
+  folder *inside* a share counts as mounted when the share is.
+- Anything else on a block device walks down to its disk with `lsblk -s`.
+
 ## Requirements
 
 Proxmox VE, Python 3.9+, `curl`. `smartmontools` for disk health, `ss` (iproute2)
 inside guests for port discovery — both optional, and their absence degrades one
 feature rather than breaking the page.
+
+## Transfers
+
+Bulk copies run outside the web service, so they survive restarts and reboots
+and can be paused. `bin/media-dashboard-transfer` owns them:
+
+* A transfer is a spec, `/var/lib/media-dashboard/transfers/spec/<id>.json`:
+  a title, a lane count (1-4 parallel rsync streams), and `(src, dst)` items.
+  Totals and the destination's starting size are measured once and stored in
+  the spec, so a restart never recounts what it already copied.
+* Each runs as `mdash-transfer@<id>.service` (template written by install.sh),
+  **enabled** while it has work left, so a reboot resumes it. A source that is
+  unreachable makes it exit 75 and systemd retries every 2 minutes. Before
+  that, it tries `mount` on the fstab entry covering the path. An invalid spec
+  exits 2, which is never retried. rsync (`-rtp`, `--partial-dir`) skips what
+  already arrived, so stop/start is always safe. Copies take the owner of the
+  folder they land in and mode 2775/664.
+* Paths are validated *in the transfer tool*, as root, against the detected
+  roots: sources under the shared/bulk roots or a network share
+  (`site.remote_roots()`), destinations only under the shared/bulk roots.
+  The web side's own checks are a courtesy, not the boundary.
+* The web service never touches units. The file manager's paste of a folder
+  (or a file over 1 GB) writes a spec and spools `transfer.start`. The card's
+  Pause / Resume / Cancel / Dismiss buttons (admins only, form POST to
+  `/api/transfers`) spool `transfer.<op>` naming only the id.
+
+`mdash_transfers.py` renders one card per status file in
+`/var/lib/media-dashboard/transfers/*.json` at the front of the status page.
+Any other job can publish a card the same way, without controls (the schema is
+in the module docstring). Running transfers that stop updating show as stale
+after 15 minutes; finished ones drop off after a day.

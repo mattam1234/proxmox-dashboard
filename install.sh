@@ -38,7 +38,10 @@ if [[ "${1:-}" == "--uninstall" ]]; then
     say "stopping and disabling units"
     systemctl disable --now media-dashboard.timer media-dashboard-web.service \
         media-dashboard-runner.service 2>/dev/null || true
-    rm -f "$UNITS"/media-dashboard{,-web,-runner}.service "$UNITS"/media-dashboard.timer
+    systemctl stop 'mdash-transfer@*' 2>/dev/null || true
+    rm -f "$UNITS"/multi-user.target.wants/mdash-transfer@*.service
+    rm -f "$UNITS"/media-dashboard{,-web,-runner}.service "$UNITS"/media-dashboard.timer \
+          "$UNITS"/mdash-transfer@.service
     rm -rf "$UNITS"/media-dashboard-web.service.d \
            "$UNITS"/media-dashboard-runner.service.d
     systemctl daemon-reload
@@ -135,6 +138,29 @@ ProtectHome=read-only
 PrivateTmp=yes
 StandardOutput=journal
 StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+
+# One unit per background transfer (media-dashboard-transfer). Enabled while
+# a transfer has work left, so a reboot resumes it; a vanished source exits 75
+# and is retried, a bad spec exits 2 and is not.
+cat > "$UNITS/mdash-transfer@.service" <<'UNIT'
+[Unit]
+Description=Dashboard transfer %i
+Wants=network-online.target
+After=network-online.target remote-fs.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/media-dashboard-transfer run %i
+Restart=on-failure
+RestartSec=120
+RestartPreventExitStatus=2
+SuccessExitStatus=143 SIGTERM
+Nice=10
+IOSchedulingClass=idle
 
 [Install]
 WantedBy=multi-user.target

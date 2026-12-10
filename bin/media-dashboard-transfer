@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""Resumable background transfers (bulk copies) for the media dashboard.
+
+    media-dashboard-transfer list
+    media-dashboard-transfer start|pause|resume|cancel|dismiss <id>
+    media-dashboard-transfer run <id>        (what mdash-transfer@<id> runs)
+    media-dashboard-transfer new <title> <src> <dst> [<src> <dst> ...] [--lanes N]
+
+A transfer is a spec, SPEC_DIR/<id>.json, naming one or more (src, dst) items.
+The web UI writes specs (file manager "paste") and the runner calls start /
+pause / resume / cancel / dismiss here; nothing else is trusted, so every path
+is re-checked against the detected storage roots before rsync runs as root.
+
+Each transfer runs as its own unit, mdash-transfer@<id>.service (installed by
+install.sh). It is *enabled* while it has work left, so a reboot resumes it,
+and Restart=on-failure brings it back when a source vanishes mid-copy. rsync
+skips what already arrived, so stopping and starting is always safe. Progress
+goes to STATE_DIR/<id>.json in the shape mdash_transfers renders as a card.
+"""
+
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, "/usr/local/lib/mdash")
+import mdash_site as site                                   # noqa: E402
+
+STATE_DIR = "/var/lib/media-dashboard/transfers"
+SPEC_DIR = os.path.join(STATE_DIR, "spec")
+UNIT = "mdash-transfer@{}.service"
+ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+TICK = 60                     # seconds between progress snapshots
+EX_RETRY = 75                 # exit code that makes systemd try again later
+RSYNC_DONE_WITH_WARNINGS = {23, 24}   # some files unreadable / vanished
+
+
+# ------------------------------------------------------------------ helpers
+def die(msg, code=2):
+    """Exit 2 is final: the unit has RestartPreventExitStatus=2, so a bad spec
+    is not retried forever. Unreachable sources exit EX_RETRY instead."""
+    print(f"media-dashboard-transfer: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def need_id(tid):
+    if not ID_RE.match(tid or ""):
+        die("invalid transfer id")
+    return tid
+
+
+def _within(path, roots):
+    real = os.path.realpath(path)
+    return any(real == r or real.startswith(r.rstrip("/") + "/") for r in roots)
+
+
+def roots():
+    """(readable, writable). Sources may come from a network share, but
+    destinations are only ever the host's own media storage."""
+    local = [r for r in [site.shared_root()] + site.bulk_roots() if r]
+    return local + site.remote_roots(), local
+
+
+def spec_path(tid):
+    return os.path.join(SPEC_DIR, tid + ".json")
+
+
+def load_spec(tid):
+    try:
+        with open(spec_path(tid)) as f:
+            spec = json.load(f)
+    except (OSError, ValueError):
+        die(f"no such transfer: {tid}")
+    readable, writable = roots()
+    items = spec.get("items")
+    if not isinstance(items, list) or not items:
+        die("spec has no items")
+    for it in items:
+        src, dst = str(it.get("src") or ""), str(it.get("dst") or "")
+        if not src.startswith("/") or not _within(src, readable):
+            die(f"source outside the allowed roots: {src}")
+        if not dst.startswith("/") or not _within(dst, writable):
+            die(f"destination outside the allowed roots: {dst}")
+        if _within(dst, [src]) or _within(src, [dst]):
+            die("source and destination overlap")
+    spec["lanes"] = max(1, min(4, int(spec.get("lanes") or 1)))
+    return spec
+
+
+def save_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def status_path(tid):
+    return os.path.join(STATE_DIR, tid + ".json")
+
+
+def read_status(tid):
+    try:
+        with open(status_path(tid)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_status(tid, spec, state, note="", done=None, rate=None):
+    old = read_status(tid)
+    items = []
+    for i, it in enumerate(spec["items"]):
+        prev = (old.get("items") or [{}] * len(spec["items"]))
+        prev = prev[i] if i < len(prev) and isinstance(prev[i], dict) else {}
+        items.append({"name": it.get("name") or os.path.basename(it["src"].rstrip("/")),
+                      "done": done[i] if done else prev.get("done", 0),
+                      "total": it.get("total") or prev.get("total", 0)})
+    save_json(status_path(tid), {
+        "id": tid, "title": spec.get("title") or "Transfer", "state": state,
+        "items": items, "rate": old.get("rate", 0) if rate is None else rate,
+        "updated": time.time(), "note": note or spec.get("note", ""),
+        "controls": True})
+
+
+def systemctl(*args):
+    return subprocess.run(["systemctl", *args], capture_output=True, text=True)
+
+
+def du(path):
+    """Apparent size in bytes, the same measure for source and destination."""
+    if not os.path.exists(path):
+        return 0
+    r = subprocess.run(["du", "-s", "--apparent-size", "--block-size=1", path],
+                       capture_output=True, text=True)
+    try:
+        return int(r.stdout.split()[0])
+    except (IndexError, ValueError):
+        return 0
+
+
+def ensure_source(path):
+    """Make a source reachable, mounting its fstab share if that is all it
+    takes. Returns an error string, or '' when it is ready."""
+    mp = ""
+    try:
+        with open("/etc/fstab") as f:
+            for line in f:
+                p = line.split()
+                if len(p) >= 2 and not p[0].startswith("#"):
+                    m = p[1].replace("\\040", " ")
+                    if (path == m or path.startswith(m.rstrip("/") + "/")) \
+                            and len(m) > len(mp):
+                        mp = m
+    except OSError:
+        pass
+    if mp and mp != "/" and not os.path.ismount(mp):
+        subprocess.run(["mount", mp], capture_output=True, timeout=90)
+        if not os.path.ismount(mp):
+            return f"source share {mp} is not reachable, retrying"
+    if not os.path.exists(path):
+        return f"source not found: {path}"
+    return ""
+
+
+# ------------------------------------------------------------------ worker
+def rsync_cmd(src, dst):
+    """Files land owned like the folder they are copied into, so a copy is
+    immediately usable by whatever already uses that folder."""
+    parent = dst
+    while not os.path.isdir(parent):
+        parent = os.path.dirname(parent)
+    st = os.stat(parent)
+    # -p makes --chmod exact: without it rsync applies the umask on top, and
+    # copies arrive 644/2755 - readable, but not writable by the group the
+    # media apps share, so they could never delete or replace them.
+    cmd = ["rsync", "-rtp", "--modify-window=2", "--partial-dir=.rsync-partial",
+           f"--chown={st.st_uid}:{st.st_gid}", "--chmod=D2775,F664",
+           "--exclude=Thumbs.db", "--exclude=desktop.ini"]
+    if os.path.isdir(src):
+        os.makedirs(dst, exist_ok=True)
+        os.chown(dst, st.st_uid, st.st_gid)
+        return cmd + [src.rstrip("/") + "/", dst.rstrip("/") + "/"]
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    return cmd + [src, dst]
+
+
+def run(tid):
+    spec = load_spec(tid)
+    items = spec["items"]
+
+    for it in items:
+        err = ensure_source(it["src"])
+        if err:
+            write_status(tid, spec, "waiting", err)
+            sys.exit(EX_RETRY)
+
+    # Totals and the destination's starting size are measured once and kept
+    # in the spec, so a restart does not count what this transfer already
+    # copied as pre-existing.
+    changed = False
+    for n, it in enumerate(items, 1):
+        if "total" not in it:
+            write_status(tid, spec, "running",
+                         f"measuring source {n}/{len(items)}")
+            it["total"] = du(it["src"])
+            changed = True
+        if "baseline" not in it:
+            it["baseline"] = du(it["dst"])
+            changed = True
+    if changed:
+        save_json(spec_path(tid), spec)
+
+    # Spread items over lanes, biggest first, each lane copying its own
+    # items one after another. Parallel streams help when one is limited by
+    # latency (SMB) rather than bandwidth.
+    lanes = [[] for _ in range(spec["lanes"])]
+    for i in sorted(range(len(items)), key=lambda i: -items[i]["total"]):
+        min(lanes, key=lambda l: sum(items[j]["total"] for j in l)).append(i)
+    lanes = [l for l in lanes if l]
+    pos = [0] * len(lanes)
+    procs = [None] * len(lanes)
+    rcs = {}
+
+    def stop(*_):
+        for p in procs:
+            if p and p.poll() is None:
+                p.terminate()
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, stop)
+
+    last_done, last_t, rate = None, None, float(read_status(tid).get("rate") or 0)
+    next_tick = 0
+    while True:
+        for k, lane in enumerate(lanes):
+            p = procs[k]
+            if p is not None and p.poll() is not None:
+                rcs[lane[pos[k]]] = p.returncode
+                pos[k] += 1
+                procs[k] = p = None
+            if p is None and pos[k] < len(lane):
+                it = items[lane[pos[k]]]
+                procs[k] = subprocess.Popen(rsync_cmd(it["src"], it["dst"]),
+                                            stdout=subprocess.DEVNULL)
+        running = any(p is not None for p in procs)
+
+        if time.time() >= next_tick or not running:
+            done = [max(0, min(it["total"], du(it["dst"]) - it["baseline"]))
+                    if rcs.get(i) != 0 else it["total"]
+                    for i, it in enumerate(items)]
+            now = time.time()
+            if last_done is not None and now > last_t:
+                inst = max(0.0, (sum(done) - last_done) / (now - last_t))
+                rate = inst if not rate else 0.7 * rate + 0.3 * inst
+            last_done, last_t = sum(done), now
+            if running:
+                write_status(tid, spec, "running", done=done, rate=rate)
+            next_tick = now + TICK
+        if not running:
+            break
+        time.sleep(2)
+
+    bad = {i: rc for i, rc in rcs.items() if rc != 0}
+    if any(rc not in RSYNC_DONE_WITH_WARNINGS for rc in bad.values()):
+        names = ", ".join(items[i].get("name", "?") for i in bad)
+        write_status(tid, spec, "waiting",
+                     f"rsync stopped early on {names}, retrying", done=done)
+        sys.exit(EX_RETRY)
+    note = ("finished, but some files could not be read - "
+            f"journalctl -u {UNIT.format(tid)}") if bad else ""
+    write_status(tid, spec, "done", note, done=done, rate=0)
+    systemctl("disable", UNIT.format(tid))
+
+
+# ------------------------------------------------------------------ controls
+def start(tid):
+    spec = load_spec(tid)
+    write_status(tid, spec, "queued", "starting")
+    r = systemctl("enable", "--now", UNIT.format(tid))
+    if r.returncode:
+        write_status(tid, spec, "failed", r.stderr.strip()[:200])
+        die(r.stderr.strip() or "could not start")
+    print(f"{tid}: started")
+
+
+def pause(tid):
+    spec = load_spec(tid)
+    systemctl("disable", "--now", UNIT.format(tid))
+    write_status(tid, spec, "paused", "paused - resume continues where it stopped")
+    print(f"{tid}: paused")
+
+
+def cancel(tid):
+    spec = load_spec(tid)
+    systemctl("disable", "--now", UNIT.format(tid))
+    write_status(tid, spec, "cancelled",
+                 "cancelled - files copied so far were kept", rate=0)
+    print(f"{tid}: cancelled")
+
+
+def dismiss(tid):
+    need_id(tid)
+    if systemctl("is-active", UNIT.format(tid)).stdout.strip() in ("active", "activating"):
+        die("still running - pause or cancel it first")
+    systemctl("disable", UNIT.format(tid))
+    for p in (status_path(tid), spec_path(tid)):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    print(f"{tid}: removed from the dashboard")
+
+
+def new(args):
+    lanes = 1
+    if "--lanes" in args:
+        i = args.index("--lanes")
+        lanes = int(args[i + 1])
+        del args[i:i + 2]
+    if len(args) < 3 or len(args) % 2 == 0:
+        die("usage: new <title> <src> <dst> [<src> <dst> ...] [--lanes N]")
+    title, pairs = args[0], args[1:]
+    tid = f"t{int(time.time())}-{os.urandom(2).hex()}"
+    items = [{"name": os.path.basename(pairs[i].rstrip("/")),
+              "src": pairs[i], "dst": pairs[i + 1]}
+             for i in range(0, len(pairs), 2)]
+    save_json(spec_path(tid), {"id": tid, "title": title, "items": items,
+                               "lanes": lanes, "created": time.time()})
+    try:
+        load_spec(tid)
+    except SystemExit:
+        os.remove(spec_path(tid))       # refused: leave nothing behind
+        raise
+    start(tid)
+
+
+def list_all():
+    try:
+        names = sorted(n[:-5] for n in os.listdir(SPEC_DIR) if n.endswith(".json"))
+    except OSError:
+        names = []
+    if not names:
+        print("no transfers")
+    for tid in names:
+        st = read_status(tid)
+        items = st.get("items") or []
+        done = sum(i.get("done", 0) for i in items)
+        total = sum(i.get("total", 0) for i in items)
+        pct = 100 * done / total if total else 0
+        rate = st.get("rate") or 0
+        eta = f", ~{(total - done) / rate / 3600:.0f} h left" \
+            if rate and st.get("state") == "running" else ""
+        print(f"{tid:<18} {st.get('state', '?'):<9} {pct:5.1f}%  "
+              f"{done / 1e9:,.0f} / {total / 1e9:,.0f} GB  "
+              f"{rate / 1e6:.0f} MB/s{eta}  {st.get('title', '')}")
+        if st.get("note"):
+            print(f"{'':<18} {st['note']}")
+        for i in items:
+            p = 100 * i["done"] / i["total"] if i.get("total") else 0
+            print(f"{'':<20}{i['name']:<28} {p:5.1f}%  of {i['total'] / 1e9:,.0f} GB")
+
+
+def main():
+    if os.geteuid() != 0:
+        die("run as root")
+    a = sys.argv[1:]
+    if not a or a[0] in ("-h", "--help"):
+        print(__doc__)
+        return
+    cmd = a[0]
+    if cmd == "list":
+        return list_all()
+    if cmd == "new":
+        return new(a[1:])
+    if len(a) != 2:
+        die(f"usage: {cmd} <id>")
+    tid = need_id(a[1])
+    {"run": run, "start": start, "resume": start, "pause": pause,
+     "cancel": cancel, "dismiss": dismiss}.get(cmd, lambda _: die("unknown command"))(tid)
+
+
+if __name__ == "__main__":
+    main()

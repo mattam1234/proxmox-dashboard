@@ -51,6 +51,7 @@ import mdash_fleetui                                   # noqa: E402
 import mdash_creds                                     # noqa: E402
 import mdash_update                                    # noqa: E402
 import mdash_settings                                  # noqa: E402
+import mdash_transfers                                 # noqa: E402
 
 # Listen on the internal bridge, whatever it turned out to be - never on the
 # uplink, which is DHCP and faces the LAN.
@@ -71,7 +72,11 @@ def jellyfin_base():
 # is refused, which is what stops ../ traversal. The roots are the storage the
 # host was found to have, so a box that keeps its media elsewhere still browses
 # and one with no media shares browses nothing.
-BROWSE_ROOTS = [r for r in ([site.shared_root()] + site.bulk_roots()) if r]
+# Network shares (mdash_site.remote_roots) are browsable too, chiefly as a
+# source to copy from; pastes into them are refused below.
+REMOTE_ROOTS = site.remote_roots()
+BROWSE_ROOTS = [r for r in ([site.shared_root()] + site.bulk_roots()
+                            + REMOTE_ROOTS) if r]
 
 _fails = {}
 # Requests arrive two ways: straight off the internal bridge, and proxied by the
@@ -978,7 +983,8 @@ async function opPaste(){
   if(!CLIP)return;
   const j=await post({action:CLIP.mode==='cut'?'move':'copy',src:CLIP.path,dst:CWD});
   if(!j)return;
-  if(j.job){toast('Copy started in the background.');pollJobs();}
+  if(j.transfer){toast('Copy started in the background - progress, pause and cancel are on the Status page.');}
+  else if(j.job){toast('Copy started in the background.');pollJobs();}
   else toast('Moved.');
   CLIP=null; go(CWD);
 }
@@ -1339,7 +1345,9 @@ JOB_ACTIONS = {"update.docker", "update.apt", "update.arr", "update.host",
                "service.systemd", "service.docker", "service.ct",
                "tunnel.ingress", "pkg.install", "pkg.remove", "pkg.refresh",
                "template.download", "dashboard.check",
-               "dashboard.update", "postinstall.run"}
+               "dashboard.update", "postinstall.run",
+               "transfer.start", "transfer.pause", "transfer.resume",
+               "transfer.cancel", "transfer.dismiss"}
 
 SOURCES_FILE = "/etc/media-dashboard/sources.json"
 
@@ -2555,6 +2563,8 @@ TOPO_DEFS = """
 <symbol id="i-vm" viewBox="0 0 24 24"><rect x="2.5" y="4" width="19" height="12.5" rx="2" fill="#8b5cf6"/><path d="M9 20.5h6M12 16.5v4" stroke="#8b5cf6" stroke-width="2" stroke-linecap="round"/></symbol>
 <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 012-2h4.2l2 2H19a2 2 0 012 2v8a2 2 0 01-2 2H5a2 2 0 01-2-2z" fill="#f59e0b"/></symbol>
 <symbol id="i-disk" viewBox="0 0 24 24"><path d="M4 6.5v11c0 1.8 3.6 3.2 8 3.2s8-1.4 8-3.2v-11z" fill="#64748b"/><ellipse cx="12" cy="6.5" rx="8" ry="3.2" fill="#94a3b8"/><circle cx="12" cy="6.5" r="1.5" fill="#475569"/></symbol>
+<symbol id="i-pool" viewBox="0 0 24 24"><path d="M3 9v9c0 1.5 4 2.6 9 2.6s9-1.1 9-2.6V9z" fill="#0e7490"/><ellipse cx="12" cy="9" rx="9" ry="2.6" fill="#22d3ee"/><path d="M3 13.5c0 1.5 4 2.6 9 2.6s9-1.1 9-2.6" fill="none" stroke="#67e8f9" stroke-width="1.2"/></symbol>
+<symbol id="i-share" viewBox="0 0 24 24"><rect x="3" y="3.5" width="18" height="11" rx="2" fill="#6366f1"/><circle cx="7" cy="9" r="1.3" fill="#e0e7ff"/><rect x="11" y="14.5" width="2" height="3" fill="#64748b"/><rect x="4" y="17.5" width="16" height="2.4" rx="1.2" fill="#94a3b8"/></symbol>
 <symbol id="i-generic" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="#94a3b8"/><circle cx="12" cy="12" r="3" fill="#e2e8f0"/></symbol>
 <marker id="a-net" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#6366f1"/></marker>
 <marker id="a-tunnel" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#f38020"/></marker>
@@ -2570,7 +2580,7 @@ TOPO_PAGE = """<!doctype html><meta charset="utf-8"><title>Topology</title>
 __NAV__
 __DEFS__
 <h1>Topology</h1>
-<div class="sub" id="stamp">Live map of guests, services, volumes and disks.</div>
+<div class="sub" id="stamp">Live map of guests, services, volumes, pools, shares and disks.</div>
 <div class="tp">
   <div class="pane">
     <div class="tb">
@@ -2671,6 +2681,9 @@ function layout(d){
   var cts=d.nodes.filter(function(n){return n.kind==='ct';});
   var edgeZ=d.nodes.filter(function(n){return n.zone==='edge';});
   var mounts=d.nodes.filter(function(n){return n.zone==='storage';});
+  // What a volume really sits on - a ZFS pool, or a file server across the
+  // network - gets a column of its own between the volumes and the disks.
+  var backing=d.nodes.filter(function(n){return n.zone==='backing';});
   var disks=d.nodes.filter(function(n){return n.zone==='device';});
 
   // The column of each guest is derived from the data flow itself, so a guest
@@ -2740,8 +2753,10 @@ function layout(d){
   }).forEach(function(n,ix){singles.push({node:n,w:NW,h:NH,col:0,seed:ix});});
   mounts.slice().sort(byLabel).forEach(function(n,ix){
     singles.push({node:n,w:NW,h:NH,col:maxCol+1,seed:ix});});
-  disks.slice().sort(byLabel).forEach(function(n,ix){
+  backing.slice().sort(byLabel).forEach(function(n,ix){
     singles.push({node:n,w:NW,h:NH,col:maxCol+2,seed:ix});});
+  disks.slice().sort(byLabel).forEach(function(n,ix){
+    singles.push({node:n,w:NW,h:NH,col:maxCol+3,seed:ix});});
 
   var items=boxes.concat(singles),cols={};
   items.forEach(function(it,ix){it.i=ix;});
@@ -2887,7 +2902,8 @@ function layout(d){
   band('Edge',0,0);
   band('Guests and services',1,maxCol);
   band('Volumes',maxCol+1,maxCol+1);
-  band('Disks',maxCol+2,maxCol+2);
+  band('Pools and shares',maxCol+2,maxCol+2);
+  band('Disks',maxCol+3,maxCol+3);
 
   var bybox={};
   boxes.forEach(function(b){bybox[b.node.id]=b;});
@@ -3705,6 +3721,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return self.send_body("<h1>dashboard not generated yet</h1>", 503)
         page = decorate_status(page)
+        page = mdash_transfers.inject(page, self.is_admin())
         # The sprite has to be in the document before anything <use>s it.
         page = page.replace('<div class="wrap">',
                             '<div class="wrap">' + TOPO_DEFS + STATUS_ICON_CSS
@@ -4219,6 +4236,9 @@ class Handler(BaseHTTPRequestHandler):
         # /api/credentials/*. Checks admin itself.
         if mdash_creds.handle_post(self, p):
             return
+        # /api/transfers (card buttons). Checks admin itself.
+        if mdash_transfers.handle_post(self, p):
+            return
         if p in ("/api/dashboard/check", "/api/dashboard/update"):
             if not self.is_admin():
                 return self.send_body('{"error":"admins only"}', 403,
@@ -4506,6 +4526,9 @@ class Handler(BaseHTTPRequestHandler):
                 dstdir = safe_path(b.get("dst") or "")
                 if dstdir is None or not os.path.isdir(dstdir):
                     return bad("destination folder not found or outside allowed roots")
+                if any(dstdir == r or dstdir.startswith(r + os.sep)
+                       for r in REMOTE_ROOTS):
+                    return bad("network shares are read-only here - copy from them, not into them")
                 dest = os.path.join(dstdir, os.path.basename(src.rstrip("/")))
                 if os.path.exists(dest):
                     return bad("destination already has a file with that name")
@@ -4519,6 +4542,13 @@ class Handler(BaseHTTPRequestHandler):
                         return bad(str(e)[:200], 500)
                     audit(me, f"MOVE {src} -> {dest}")
                     return self.send_body(json.dumps({"ok": True, "path": dest}),
+                                          200, "application/json")
+                # Folders and big files become a resumable transfer with its
+                # own card on the status page; small files copy right here.
+                if mdash_transfers.wants_transfer(src):
+                    tid = mdash_transfers.create(src, dest, me)
+                    audit(me, f"TRANSFER NEW {tid} {src} -> {dest}")
+                    return self.send_body(json.dumps({"ok": True, "transfer": tid}),
                                           200, "application/json")
                 jid = start_copy(src, dest, me)
                 return self.send_body(json.dumps({"ok": True, "job": jid}),

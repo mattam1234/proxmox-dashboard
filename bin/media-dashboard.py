@@ -11,7 +11,9 @@ site facts.
 """
 import json
 import re
+import shlex
 import shutil
+import socket
 import subprocess
 import datetime
 import html
@@ -520,7 +522,7 @@ def _ct_mounts():
 
 
 def _fstab():
-    """Mountpoint -> declared (fstype, options) for everything in /etc/fstab."""
+    """Mountpoint -> declared (source, fstype, options) for everything in /etc/fstab."""
     tab = {}
     try:
         with open("/etc/fstab") as fh:
@@ -529,28 +531,144 @@ def _fstab():
                 if not line or line.startswith("#"):
                     continue
                 p = line.split()
-                if len(p) >= 4:
-                    tab[p[1]] = {"fstype": p[2], "opts": p[3]}
+                if len(p) >= 4 and p[1].startswith("/"):
+                    # fstab spells a space in a path as \040.
+                    tab[p[1].replace("\\040", " ")] = {
+                        "source": p[0].replace("\\040", " "),
+                        "fstype": p[2], "opts": p[3]}
     except Exception:
         pass
     return tab
 
 
+NET_FS = ("nfs", "nfs4", "cifs", "smb3")
+
+
+def _covering_mount(path, tab):
+    """The fstab mountpoint a path is supposed to live under, if any.
+
+    A guest is often handed a folder *inside* a mount - a show directory on a
+    network share, say - and that folder is healthy exactly when its parent
+    mount is up, not when it is a mountpoint itself.
+    """
+    best = None
+    for m in tab or {}:
+        if m == "/":
+            continue
+        if path == m or path.startswith(m.rstrip("/") + "/"):
+            if best is None or len(m) > len(best):
+                best = m
+    return best
+
+
 def _volume_facts(host_path, tab=None):
     """Resolve a host path to its mountpoint, device, filesystem and options."""
-    src = run(f"findmnt -rno SOURCE,FSTYPE,OPTIONS --target {host_path} 2>/dev/null",
-              timeout=10)
-    mp = run(f"findmnt -rno TARGET --target {host_path} 2>/dev/null", timeout=10)
-    dev = fstype = opts = ""
-    if src:
-        bits = src.split(None, 2)
-        dev = bits[0] if bits else ""
-        fstype = bits[1] if len(bits) > 1 else ""
-        opts = bits[2] if len(bits) > 2 else ""
-    declared = (tab or {}).get(host_path)
+    out = run(f"findmnt -J -o TARGET,SOURCE,FSTYPE,OPTIONS --target "
+              f"{shlex.quote(host_path)} 2>/dev/null", timeout=10)
+    fs = {}
+    try:
+        fs = (json.loads(out).get("filesystems") or [{}])[0] if out else {}
+    except Exception:
+        pass
+    mp = fs.get("target") or ""
+    dev, fstype, opts = fs.get("source") or "", fs.get("fstype") or "", fs.get("options") or ""
+    cover = _covering_mount(host_path, tab)
+    declared = (tab or {}).get(cover) if cover else None
     return {"mountpoint": mp, "dev": dev, "fstype": fstype, "opts": opts,
-            "mounted": mp == host_path, "declared": declared,
+            "mounted": mp == (cover or host_path), "declared": declared,
+            "expected": cover or host_path,
             "ro": opts.split(",")[0] == "ro" if opts else False}
+
+
+def _zpools():
+    """pool -> size, fill, health and the vdev tree, from zpool itself.
+
+    A dataset's "device" is the pool's name, not a block device, so lsblk
+    cannot walk it down to a disk. The pool's own vdev list is the only place
+    that says which disks a dataset really lives on, and in what layout.
+    """
+    pools = {}
+    for line in run("zpool list -H -p -o name,size,alloc,free,health,frag,cap "
+                    "2>/dev/null", timeout=10).splitlines():
+        p = line.split("\t")
+        if len(p) < 7:
+            continue
+        pools[p[0]] = {"size": int(p[1]), "alloc": int(p[2]), "free": int(p[3]),
+                       "health": p[4], "frag": p[5], "cap": p[6],
+                       "vdevs": [], "scan": ""}
+    for name, pool in pools.items():
+        st = run(f"zpool status -P -L {shlex.quote(name)} 2>/dev/null", timeout=10)
+        m = re.search(r"^\s*scan:\s*(.+)$", st, re.M)
+        pool["scan"] = m.group(1).strip() if m else ""
+        cur, section = None, None
+        for line in st.splitlines():
+            m = re.match(r"^\t(\s*)(\S+)(?:\s+(\S+))?", line)
+            if not m:
+                continue
+            depth, item, state = len(m.group(1)) // 2, m.group(2), m.group(3)
+            if item == "NAME":
+                continue
+            if depth == 0:
+                # "logs", "cache", "spares", "special" head their own sections;
+                # the pool name heads the data vdevs.
+                section = "data" if item == name else item
+                continue
+            if depth == 1 and not item.startswith("/"):
+                cur = {"name": item if section == "data" else f"{section}: {item}",
+                       "state": state, "devs": [], "aux": section != "data"}
+                pool["vdevs"].append(cur)
+            elif item.startswith("/"):
+                if depth == 1 or cur is None:
+                    # A disk straight under the pool (or a section) is a
+                    # single-disk vdev of its own - no redundancy.
+                    cur = {"name": "stripe" if section == "data" else section,
+                           "state": state, "devs": [], "aux": section != "data"}
+                    pool["vdevs"].append(cur)
+                cur["devs"].append((item, state))
+                if depth == 1:
+                    cur = None
+    return pools
+
+
+def _net_source(src, fstype):
+    """(server, share) from a network mount's source: //srv/share or srv:/path."""
+    if fstype.startswith(("cifs", "smb")) and src.startswith("//"):
+        server, _, share = src[2:].partition("/")
+        return server, "/" + share
+    if ":" in src:
+        if src.startswith("["):                     # [v6::addr]:/export
+            server, _, share = src[1:].partition("]:")
+        else:
+            server, _, share = src.partition(":")
+        return server, share
+    return src, ""
+
+
+def _route_to(server, fstype):
+    """How the host reaches a file server right now: interface, source, gateway.
+
+    Asked of the kernel at collection time, so it follows the uplinks when
+    the box moves networks instead of describing how it was set up once.
+    """
+    try:
+        ip = socket.gethostbyname(server)
+    except Exception:
+        return {"ip": "", "dev": "", "src": "", "via": "", "reachable": False}
+    r = {}
+    try:
+        r = (json.loads(run(f"ip -j route get {shlex.quote(ip)} 2>/dev/null",
+                            timeout=5) or "[]") or [{}])[0]
+    except Exception:
+        pass
+    port = 445 if fstype.startswith(("cifs", "smb")) else 2049
+    ok = False
+    try:
+        with socket.create_connection((ip, port), timeout=2):
+            ok = True
+    except Exception:
+        pass
+    return {"ip": ip, "dev": r.get("dev", ""), "src": r.get("prefsrc", ""),
+            "via": r.get("gateway", ""), "port": port, "reachable": ok}
 
 
 def _service_volumes(keys):
@@ -822,6 +940,16 @@ def topology(h, cts, svcs, disks):
     # to mount is still drawn, rather than quietly vanishing from the graph.
     roots = tuple(r for r in ([site.shared_root()] + site.bulk_roots()) if r)
     vol_paths = set(ctm) | {m for m in tab if roots and m.startswith(roots)}
+    # Network shares the host has mounted, however they got there - fstab, a
+    # Proxmox nfs/cifs storage under /mnt/pve, or by hand - plus any fstab
+    # share that should be mounted and is not.
+    try:
+        live = json.loads(run("findmnt -J -o TARGET -t " + ",".join(NET_FS) +
+                              " 2>/dev/null", timeout=10) or "{}")
+        vol_paths |= {f["target"] for f in live.get("filesystems") or []}
+    except Exception:
+        pass
+    vol_paths |= {m for m, t in tab.items() if t["fstype"] in NET_FS}
     for uses in svc_vol.values():
         for path, _ in uses:
             # Collapse a library path down to the volume that holds it.
@@ -830,12 +958,23 @@ def topology(h, cts, svcs, disks):
                     vol_paths.add(root)
                     break
 
+    zpools = _zpools()
+    pool_use = {}       # pool -> [dataset, ...] that the graph routes through it
+    shares = {}         # server -> {"fstype", "shares": {share path, ...}}
+
     for path in sorted(vol_paths):
         f = _volume_facts(path, tab)
         consumers = ctm.get(path, [])
         ro_all = consumers and all(ro for _, _, ro in consumers)
         status = "ok"
         sub = f["fstype"] or "?"
+        net_fs = (f["declared"] or {}).get("fstype") if not f["mounted"] else f["fstype"]
+        if f["mounted"] and f["fstype"] == "zfs":
+            sub = f"zfs dataset {f['dev']}"
+        elif f["mounted"] and f["fstype"] in NET_FS:
+            sub = f"{f['fstype']} {f['dev']}"
+            if f["expected"] != path:
+                sub += path[len(f["expected"]):]
         # Mounted, but not the way /etc/fstab asks for it - the classic symptom
         # of a volume that came up degraded and will be wrong again next boot.
         if f["mounted"] and f["declared"]:
@@ -852,24 +991,29 @@ def topology(h, cts, svcs, disks):
         if not f["mounted"]:
             # A path that resolves to / has no disk of its own: it is a plain
             # directory on the boot volume. That may be intentional, but it is
-            # worth flagging because the boot SSD is small.
-            if f["mountpoint"] == "/":
+            # worth flagging because the boot SSD is small. Unless fstab says
+            # something should be mounted there - then it is simply down.
+            if f["mountpoint"] == "/" and not f["declared"]:
                 status = "warn"
                 sub = f"on the boot volume ({f['fstype']})"
                 issues.append(f"{path} has no disk of its own - it lives on the "
                               f"root filesystem ({h['disk']})")
             else:
                 status = "bad"
-                sub = f"NOT MOUNTED (falls back to {f['mountpoint']})"
-                issues.append(f"{path} is not mounted - writes land on {f['mountpoint']}")
+                want = f["expected"]
+                sub = f"NOT MOUNTED (falls back to {f['mountpoint'] or '?'})"
+                issues.append(f"{path} is not mounted"
+                              + (f" ({want} is down)" if want != path else "")
+                              + f" - writes land on {f['mountpoint'] or '?'}")
         elif ro_all:
             status = "warn"
         node(id=f"vol:{path}", kind="mount",
              label=os.path.basename(path.rstrip("/")) or path,
              sub=sub, zone="storage", status=status, icon="folder",
-             meta=[["Host path", path], ["Mountpoint", f["mountpoint"]],
+             meta=[["Host path", path], ["Mountpoint", f["mountpoint"] or "-"],
                    ["Device", f["dev"] or "-"], ["Filesystem", f["fstype"] or "-"],
-                   ["Mounted", "yes" if f["mounted"] else "no"],
+                   ["Mounted", "yes" if f["mounted"] else
+                    f"no (expected under {f['expected']})"],
                    ["Shared with", ", ".join(f"{c}{' (ro)' if ro else ''}"
                                              for c, _, ro in consumers) or "-"]])
 
@@ -877,13 +1021,98 @@ def topology(h, cts, svcs, disks):
             edges.append({"from": f"ct:{cid}", "to": f"vol:{path}", "kind": "storage",
                           "label": f"{ct_path}{' (ro)' if ro else ''}"})
 
-        base = _base_disk(f["dev"]) if f["dev"] else None
-        if base:
-            did = f"disk:{base}"
-            if did not in seen_disk:
+        # What is underneath: a ZFS pool, a file server, or a plain disk.
+        if f["mounted"] and f["fstype"] == "zfs":
+            pool = f["dev"].split("/")[0]
+            pool_use.setdefault(pool, []).append(f["dev"])
+            edges.append({"from": f"vol:{path}", "to": f"pool:{pool}",
+                          "kind": "storage", "label": f"dataset {f['dev']}"})
+        elif net_fs in NET_FS:
+            # Drawn even when the share is down - that is when it matters most
+            # which machine it was supposed to come from.
+            src = f["dev"] if f["mounted"] else f["declared"]["source"]
+            server, share = _net_source(src, net_fs)
+            sub_dir = path[len(f["expected"]):] if f["expected"] != path else ""
+            s = shares.setdefault(server, {"fstype": net_fs, "shares": set()})
+            s["shares"].add(share)
+            edges.append({"from": f"vol:{path}", "to": f"share:{server}",
+                          "kind": "storage",
+                          "label": f"{net_fs} {share}{sub_dir}"})
+        else:
+            base = _base_disk(shlex.quote(f["dev"])) if f["dev"].startswith("/dev/") else None
+            if base:
+                did = f"disk:{base}"
                 seen_disk.add(did)
-            edges.append({"from": f"vol:{path}", "to": did, "kind": "storage",
-                          "label": f["dev"]})
+                edges.append({"from": f"vol:{path}", "to": did, "kind": "storage",
+                              "label": f["dev"]})
+
+    # --- ZFS pools: dataset -> pool -> vdev -> disk ------------------------
+    disk_role = {}      # disk -> what it is a member of, for the disk's detail
+    for name, p in sorted(zpools.items()):
+        layout = ", ".join(sorted({v["name"].rsplit("-", 1)[0] for v in p["vdevs"]
+                                   if not v["aux"]})) or "?"
+        degraded = p["health"] != "ONLINE"
+        cap = int(p["cap"]) if p["cap"].isdigit() else 0
+        status = "bad" if p["health"] in ("FAULTED", "UNAVAIL", "SUSPENDED") else \
+                 "warn" if degraded or cap >= 90 else "ok"
+        if degraded:
+            issues.append(f"ZFS pool {name} is {p['health']}")
+        elif cap >= 90:
+            issues.append(f"ZFS pool {name} is {cap}% full")
+        node(id=f"pool:{name}", kind="pool", label=name,
+             sub=f"zfs {layout} · {human(p['size'])}, {cap}% used",
+             zone="backing", status=status, icon="pool",
+             meta=[["Type", "ZFS pool"], ["Layout", layout],
+                   ["Health", p["health"]], ["Size", human(p["size"])],
+                   ["Used", f"{human(p['alloc'])} ({cap}%)"],
+                   ["Free", human(p["free"])],
+                   ["Fragmentation", f"{p['frag']}%"],
+                   ["Last scrub", p["scan"] or "never"],
+                   ["Datasets shown", ", ".join(pool_use.get(name, [])) or "-"]]
+                  + [[f"vdev {v['name']}",
+                      f"{v['state']}: " + ", ".join(
+                          os.path.basename(d) + ("" if st == "ONLINE" else f" {st}")
+                          for d, st in v["devs"])]
+                     for v in p["vdevs"]])
+        for v in p["vdevs"]:
+            for devpath, st in v["devs"]:
+                base = _base_disk(shlex.quote(devpath))
+                if not base:
+                    continue
+                did = f"disk:{base}"
+                seen_disk.add(did)
+                disk_role[base] = f"{name} ({v['name']}{'' if st == 'ONLINE' else ', ' + st})"
+                edges.append({"from": f"pool:{name}", "to": did, "kind": "storage",
+                              "label": f"{v['name']}: {os.path.basename(devpath)}"
+                                       + ("" if st == "ONLINE" else f" {st}")})
+                if st != "ONLINE":
+                    issues.append(f"{base} is {st} in ZFS pool {name}")
+
+    # --- file servers behind network mounts, and the route to each ----------
+    guest_at = {g.get("ip"): g for g in (site.load().get("guests") or [])
+                if g.get("ip")}
+    for server, s in sorted(shares.items()):
+        r = _route_to(server, s["fstype"])
+        g = guest_at.get(r["ip"])
+        path = (f"via {r['dev']} from {r['src']}" if r["dev"] else "no route") + \
+               (f", gateway {r['via']}" if r["via"] else ", same subnet" if r["dev"] else "")
+        status = "ok" if r["reachable"] else "bad"
+        if not r["reachable"]:
+            issues.append(f"file server {server} is not answering on port "
+                          f"{r.get('port', '?')} ({path})")
+        node(id=f"share:{server}", kind="share", label=server,
+             sub=f"{s['fstype']} · {path}", zone="backing", status=status,
+             icon="share",
+             meta=[["Type", f"{s['fstype']} file server"],
+                   ["Address", r["ip"] or "does not resolve"],
+                   ["Guest", f"CT {g['id']}" if g else "no - another machine"],
+                   ["Shares", ", ".join(sorted(s["shares"]))],
+                   ["Route", path],
+                   ["Interface", r["dev"] or "-"],
+                   ["Source address", r["src"] or "-"],
+                   ["Gateway", r["via"] or ("none (on-link)" if r["dev"] else "-")],
+                   ["Answering", f"yes (tcp/{r['port']})" if r["reachable"]
+                    else f"no (tcp/{r.get('port', '?')})"]])
 
     # --- the pool, its branches, and who has it mounted --------------------
     stor = site.storage_info()
@@ -979,12 +1208,21 @@ def topology(h, cts, svcs, disks):
         if health and "PASSED" not in health.upper() and "OK" not in health.upper():
             status = "bad"
             notes.append(f"SMART: {health}")
-        in_use = did in seen_disk
+        # A disk is busy if the graph routes through it, or if the host itself
+        # has something on it - the boot disk carries / and swap but no guest
+        # volume, and is anything but idle.
+        own = [m for m in run(f"lsblk -nro MOUNTPOINTS {devpath} 2>/dev/null",
+                              timeout=10).split() if m]
+        in_use = did in seen_disk or bool(own)
         if not in_use and status == "ok":
             status = "idle"
 
         # Fullness of whichever volume sits on this disk.
         fill = ""
+        if base in disk_role:
+            fill = f"member of ZFS pool {disk_role[base]}"
+        elif own:
+            fill = "host: " + ", ".join(own)
         for d in disks:
             if _base_disk(d["dev"]) == base:
                 fill = f"{d['pct']}% full, {d['avail']} free"
