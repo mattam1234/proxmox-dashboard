@@ -83,12 +83,22 @@ no database, no container.
 
 ## What you get
 
+Navigation is a sidebar in three layers. **Everyone** gets Home, Overview,
+Library, Files, Dashboards, Topology and Fleet. **Admins** also get an
+Infrastructure group (Proxmox, Routing, Terminal) and an Administration group.
+Hiding a link is only a convenience: every admin route checks the role itself.
+The top of the sidebar is a *host plate* with the host's name and one light per
+guest, coloured by state. It is read from the topology the collector already
+writes, so it is right on any host.
+
 | Tab | What it does |
 |---|---|
-| **Status** | Host, guests, services with live versions, disks with SMART verdicts |
+| **Home** | Where everyone lands: the apps they can open (chosen by app role and public hostname), what is downloading, what is new in the library, and for admins what needs attention |
+| **Proxmox** | Admin only. Nodes with live CPU and memory history; every LXC and VM with start, shut down, reboot, force stop, suspend, console, snapshots (take, roll back, delete) and back up now; storage; backups per storage; the cluster task log |
+| **Overview** | Host, guests, services with live versions, disks with SMART verdicts |
 | **Topology** | Interactive graph of hosts, guests, services, storage and the links between them — every edge probed, never assumed |
 | **Fleet** | Several Proxmox hosts on one page, led by the union of everything wrong on any of them |
-| **Catalog** | Your Jellyfin library, browsable and searchable |
+| **Library** | Your Jellyfin library, browsable and searchable |
 | **App store** | Deploy helper scripts and Docker stacks; browse and install apt packages on the host or in any container |
 | **Files** | Browse and download from the storage this host shares into its guests |
 | **Users / User sync** | One account list, provisioned out to Jellyfin, Jellyseerr, Grafana, Immich and others |
@@ -96,6 +106,37 @@ no database, no container.
 | **Dashboards** | Other web UIs plugged into this one — embedded, or served through it so they need no public URL at all |
 | **Routing** | Read and edit Cloudflare Tunnel routes, with each route shown as the service it publishes |
 | **Terminal / Claude / Usage** | Admin tmux terminal, an assistant pane, and resource history |
+
+### Proxmox, without giving the web page root
+
+The Proxmox tab reads through `pvesh` and acts through spooled jobs, like the
+rest of the dashboard. The web service still cannot run either. Reads are
+runner *queries* (`pve.get`, `pve.many`) matched against an allow-list of node,
+guest, storage and task paths, and nothing under `/access` is on it. Writes
+are runner *jobs* (`pve.guest`, `pve.snapshot`, `pve.backup`). The runner checks
+each one again against `/cluster/resources` before it runs anything. A single
+node, a cluster, LXC-only and VM-only hosts all render from what the API
+reports; no node or guest is named anywhere in the code.
+
+### Which apps a member sees on Home
+
+An app appears for everyone when it has a public hostname *and* its role in
+the `APPS` table is something a household member opens (media server,
+requests, photos, game library and the like). Admins see every detected
+service, and one with no public hostname links to its internal address.
+Correct the guess in `/etc/media-dashboard/home.json`:
+
+```json
+{ "everyone": ["Grafana"], "hide": ["Questarr"] }
+```
+
+### Look and feel
+
+One stylesheet core (`SHARED CORE`, in both the collector and the web script)
+plus the shell CSS in `lib/mdash_ui.py`. Light and dark follow the system, and
+the sidebar has a toggle stored per browser. The type is IBM Plex Sans,
+embedded in `lib/mdash_fontdata.py` (SIL OFL), so no browser ever fetches a
+font from a third party.
 
 ### Reaching a service you have not published
 

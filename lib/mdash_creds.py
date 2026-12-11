@@ -232,7 +232,7 @@ CSS = """
 .cr .btn.ghost{background:transparent;color:var(--fg);border:1px solid var(--line)}
 .cr .btn:disabled{opacity:.5;cursor:default}
 .cr .grp{margin-bottom:20px}
-.cr .grp h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;
+.cr .grp h2{font-size:13px;text-transform:none;letter-spacing:0;
   color:var(--muted);margin:0 0 8px}
 .cr .items{display:grid;gap:9px;
   grid-template-columns:repeat(auto-fill,minmax(300px,1fr))}

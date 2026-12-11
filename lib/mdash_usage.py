@@ -479,8 +479,8 @@ CSS = """
   border-radius:var(--r);box-shadow:var(--shadow);
   padding:18px 20px;margin-bottom:12px;display:flex;gap:20px;
   align-items:flex-end;justify-content:space-between;flex-wrap:wrap}
-.hero .lab{font-size:12px;color:var(--muted);text-transform:uppercase;
-  letter-spacing:.07em}
+.hero .lab{font-size:12px;color:var(--muted);text-transform:none;
+  letter-spacing:0}
 .hero .fig{font-size:52px;line-height:1.05;font-weight:650;margin-top:4px;
   letter-spacing:-.02em}
 .hero .sub{font-size:13px;color:var(--muted);margin-top:6px}
@@ -495,8 +495,8 @@ CSS = """
   gap:10px;margin-bottom:16px}
 .tile{background:var(--card);border:1px solid var(--line);
   border-radius:var(--r);box-shadow:var(--shadow);padding:12px 14px}
-.tile .lab{font-size:11px;color:var(--muted);text-transform:uppercase;
-  letter-spacing:.06em}
+.tile .lab{font-size:13px;color:var(--muted);text-transform:none;
+  letter-spacing:0}
 .tile .val{font-size:23px;font-weight:600;margin-top:3px;letter-spacing:-.01em}
 .tile .sub{font-size:11.5px;color:var(--muted);margin-top:2px}
 /* .card and .card h2 are the dashboard's own components - deliberately not
@@ -519,8 +519,8 @@ CSS = """
 .legend .lg{display:flex;align-items:center;gap:6px}
 .legend i{width:10px;height:10px;border-radius:3px;display:inline-block}
 .utab{width:100%;border-collapse:collapse;font-size:13px}
-.utab th{text-align:left;font-size:11px;text-transform:uppercase;
-  letter-spacing:.06em;color:var(--muted);font-weight:600;padding:0 10px 8px 0;
+.utab th{text-align:left;font-size:13px;text-transform:none;
+  letter-spacing:0;color:var(--muted);font-weight:600;padding:0 10px 8px 0;
   border-bottom:1px solid var(--line)}
 .utab td{padding:9px 10px 9px 0;border-bottom:1px solid var(--line);
   vertical-align:top}

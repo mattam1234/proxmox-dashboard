@@ -310,6 +310,16 @@ def jellyfin_key():
     return (cfg.get("api_key") or "").strip() or _key_file()
 
 
+def jellyfin_auth(key):
+    """The header Jellyfin authenticates an API key by, as a (name, value) pair.
+
+    Jellyfin 12 stopped honouring the legacy X-Emby-Token header (every call
+    answered 401 with a perfectly valid key). The Authorization form below is
+    the documented one and is accepted by 10.x as well, so it is used for all.
+    """
+    return "Authorization", f'MediaBrowser Token="{key}"'
+
+
 class Jellyfin(Adapter):
     KEY, LABEL = "jellyfin", "Jellyfin"
     NEEDS = ("api_key",)
@@ -326,7 +336,8 @@ class Jellyfin(Adapter):
         return True, ""
 
     def _h(self):
-        return {"X-Emby-Token": self._key()}
+        name, value = jellyfin_auth(self._key())
+        return {name: value}
 
     def _get(self, path):
         return http("GET", self.base + path, headers=self._h())
@@ -1254,7 +1265,7 @@ background:color-mix(in srgb,var(--card) 60%,var(--bg))}
 cursor:pointer}
 .us-cell input{width:16px;height:16px;accent-color:var(--accent);cursor:pointer}
 .us-cell.off input{cursor:not-allowed}
-.us-tag{font-size:10.5px;letter-spacing:.02em;text-transform:uppercase;
+.us-tag{font-size:13px;letter-spacing:0;text-transform:none;
 color:var(--muted)}
 .us-tag.ready{color:var(--ok)} .us-tag.stale{color:var(--warn)}
 .us-tag.missing{color:var(--accent)} .us-tag.error{color:var(--bad)}

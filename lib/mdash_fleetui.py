@@ -57,14 +57,14 @@ CSS = """
 .fl .kpi{background:var(--card);border:1px solid var(--line);border-radius:10px;
   padding:11px 15px;min-width:104px;flex:1 1 104px}
 .fl .kpi b{display:block;font-size:21px;line-height:1.15;font-weight:650}
-.fl .kpi span{font-size:11px;color:var(--muted);text-transform:uppercase;
-  letter-spacing:.05em}
+.fl .kpi span{font-size:13px;color:var(--muted);text-transform:none;
+  letter-spacing:0}
 .fl .kpi.bad b{color:var(--bad)}
 .fl .kpi.warn b{color:#d97706}
 .fl .alerts{background:var(--card);border:1px solid var(--line);border-radius:10px;
   overflow:hidden}
-.fl .alerts h2{margin:0;padding:10px 14px;font-size:12px;text-transform:uppercase;
-  letter-spacing:.06em;color:var(--muted);border-bottom:1px solid var(--line)}
+.fl .alerts h2{margin:0;padding:10px 14px;font-size:13px;text-transform:none;
+  letter-spacing:0;color:var(--muted);border-bottom:1px solid var(--line)}
 .fl .alerts .row{display:flex;gap:10px;align-items:baseline;padding:8px 14px;
   border-bottom:1px solid var(--line);font-size:13px}
 .fl .alerts .row:last-child{border-bottom:0}
@@ -118,7 +118,7 @@ CSS = """
   border:1px solid var(--line);border-radius:9px;overflow:hidden}
 .fl .peers th,.fl .peers td{text-align:left;padding:9px 11px;
   border-bottom:1px solid var(--line);font-size:13px}
-.fl .peers th{font-size:11px;text-transform:uppercase;letter-spacing:.06em;
+.fl .peers th{font-size:13px;text-transform:none;letter-spacing:0;
   color:var(--muted)}
 .fl .peers tr:last-child td{border-bottom:0}
 .fl .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}

@@ -204,8 +204,12 @@ def inject(page, admin=False):
         return page
     if not cards:
         return page
-    return page.replace('<div class="grid">',
-                        CSS + '<div class="grid">\n' + cards, 1)
+    # The Overview leaves an empty <div class="grid xfers"> for these; older
+    # pages only had the stat-card grid.
+    for anchor in ('<div class="grid xfers">', '<div class="grid">'):
+        if anchor in page:
+            return page.replace(anchor, CSS + anchor + "\n" + cards, 1)
+    return page
 
 
 # ------------------------------------------------------------------ creating

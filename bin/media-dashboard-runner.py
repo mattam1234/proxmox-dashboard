@@ -629,6 +629,87 @@ def act_service_ct(p):
     ]
 
 
+# ---- Proxmox guest actions (the writing half)
+
+def _pve_guest(p):
+    """Validate node/type/vmid against what the cluster says exists now."""
+    try:
+        vmid = int(p.get("vmid"))
+    except (TypeError, ValueError):
+        raise ValueError("vmid must be a number")
+    gtype = str(p.get("type") or "")
+    if gtype not in ("lxc", "qemu"):
+        raise ValueError("type must be lxc or qemu")
+    for r in pve_get("/cluster/resources", {"type": "vm"}) or []:
+        if r.get("vmid") == vmid and r.get("type") == gtype:
+            return r["node"], gtype, vmid, r
+    raise ValueError(f"{gtype} {vmid} does not exist in this cluster")
+
+
+_PVE_GUEST_OPS = {"lxc": ("start", "shutdown", "reboot", "stop", "suspend", "resume"),
+                  "qemu": ("start", "shutdown", "reboot", "stop", "suspend",
+                           "resume", "reset")}
+
+
+def act_pve_guest(p):
+    node, gtype, vmid, _ = _pve_guest(p)
+    op = str(p.get("op") or "")
+    if op not in _PVE_GUEST_OPS[gtype]:
+        raise ValueError(f"{op!r} is not something a {gtype} guest can do")
+    base = f"/nodes/{node}/{gtype}/{vmid}/status"
+    extra = " --timeout 120" if op == "shutdown" else ""
+    return [
+        (op, f"pvesh create {sh(base + '/' + op)}{extra}"),
+        ("status", f"pvesh get {sh(base + '/current')} --output-format json-pretty"
+                   " | grep -E '\"(status|qmpstatus|uptime)\"' || true"),
+    ]
+
+
+def act_pve_snapshot(p):
+    node, gtype, vmid, _ = _pve_guest(p)
+    op = str(p.get("op") or "")
+    name = str(p.get("name") or "")
+    if not _PVE_SNAP.match(name):
+        raise ValueError("snapshot names are 2-40 letters, digits, - or _, "
+                         "starting with a letter")
+    base = f"/nodes/{node}/{gtype}/{vmid}/snapshot"
+    if op == "create":
+        desc = str(p.get("description") or "")[:200]
+        cmd = f"pvesh create {sh(base)} --snapname {sh(name)}"
+        if desc:
+            cmd += f" --description {sh(desc)}"
+        if gtype == "qemu" and p.get("vmstate"):
+            cmd += " --vmstate 1"
+    elif op == "rollback":
+        cmd = f"pvesh create {sh(base + '/' + name + '/rollback')}"
+    elif op == "delete":
+        cmd = f"pvesh delete {sh(base + '/' + name)}"
+    else:
+        raise ValueError("op must be create, rollback or delete")
+    return [(f"{op} {name}", cmd),
+            ("list", f"pvesh get {sh(base)} --output-format text --noborder 1 || true")]
+
+
+def act_pve_backup(p):
+    node, gtype, vmid, _ = _pve_guest(p)
+    store = str(p.get("storage") or "")
+    if not re.match("^" + _PVE_STORE + "$", store):
+        raise ValueError("pick a backup storage")
+    ok = [s.get("storage") for s in pve_get(f"/nodes/{node}/storage",
+                                            {"content": "backup"}) or []]
+    if store not in ok:
+        raise ValueError(f"{store} does not accept backups on {node}")
+    mode = str(p.get("mode") or "snapshot")
+    if mode not in ("snapshot", "suspend", "stop"):
+        raise ValueError("mode must be snapshot, suspend or stop")
+    note = re.sub(r"[^A-Za-z0-9 ._:-]", "", str(p.get("notes") or ""))[:80]
+    cmd = (f"pvesh create {sh('/nodes/' + node + '/vzdump')} --vmid {vmid} "
+           f"--storage {sh(store)} --mode {mode} --compress zstd")
+    if note:
+        cmd += f" --notes-template {sh(note)}"
+    return [("backup", cmd)]
+
+
 def act_catalog_refresh(p):
     """Rebuild the catalogue now instead of waiting for the hourly sweep.
 
@@ -1030,6 +1111,96 @@ def q_pveam_catalog(p):
     return {"rows": rows, "storages": stores, "total": len(rows)}
 
 
+# ---- Proxmox API (read-only half)
+#
+# Everything below goes through pvesh, which talks to the local pveproxy API as
+# root without a token. The web UI cannot run it (ProtectSystem=strict), so it
+# asks here. Paths are matched against a short allow-list rather than passed
+# through: a query can read node, guest, storage and task state, never config
+# under /access or anything that writes.
+
+_PVE_NODE = r"[A-Za-z0-9][A-Za-z0-9.-]{0,62}"
+_PVE_ID = r"[1-9][0-9]{1,8}"
+_PVE_STORE = r"[A-Za-z0-9][A-Za-z0-9._-]{0,64}"
+_PVE_SNAP = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{1,39}$")
+_PVE_READ = [re.compile("^" + r + "$") for r in (
+    r"/version", r"/cluster/resources", r"/cluster/status", r"/cluster/tasks",
+    r"/cluster/backup", r"/nodes",
+    rf"/nodes/{_PVE_NODE}/(status|storage|tasks|rrddata|network|disks/list)",
+    rf"/nodes/{_PVE_NODE}/(lxc|qemu)",
+    rf"/nodes/{_PVE_NODE}/(lxc|qemu)/{_PVE_ID}/(status/current|config|snapshot|rrddata|pending)",
+    rf"/nodes/{_PVE_NODE}/storage/{_PVE_STORE}/(status|content)",
+    rf"/nodes/{_PVE_NODE}/tasks/UPID:[A-Za-z0-9:._@!-]{{10,160}}/(log|status)",
+)]
+_PVE_ARGS = {"timeframe": re.compile(r"^(hour|day|week|month|year)$"),
+             "cf": re.compile(r"^(AVERAGE|MAX)$"),
+             "content": re.compile(r"^(backup|iso|vztmpl|images|rootdir)$"),
+             "vmid": re.compile(r"^[1-9][0-9]{1,8}$"),
+             "limit": re.compile(r"^[0-9]{1,4}$"),
+             "start": re.compile(r"^[0-9]{1,6}$"),
+             "errors": re.compile(r"^[01]$"),
+             "type": re.compile(r"^(vm|storage|node|sdn)$")}
+
+
+def pve_get(path, args=None):
+    """One read through pvesh. Raises ValueError for anything off the list."""
+    path = str(path or "")
+    if not any(r.match(path) for r in _PVE_READ):
+        raise ValueError(f"path not allowed: {path[:80]}")
+    extra = ""
+    for k, v in (args or {}).items():
+        v = str(v)
+        if k not in _PVE_ARGS or not _PVE_ARGS[k].match(v):
+            raise ValueError(f"argument not allowed: {k}")
+        extra += f" --{k} {sh(v)}"
+    try:
+        r = subprocess.run(f"pvesh get {sh(path)}{extra} --output-format json",
+                           shell=True, capture_output=True, text=True, timeout=40)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"pvesh timed out on {path}")
+    if r.returncode != 0:
+        raise ValueError((r.stderr or r.stdout or "pvesh failed").strip()[:300])
+    try:
+        return json.loads(r.stdout or "null")
+    except ValueError:
+        return (r.stdout or "").strip()
+
+
+def _pve_many(calls):
+    """Run several reads at once. pvesh is ~1s of perl start-up per call, so a
+    page that needs five of them would otherwise wait five seconds."""
+    out, threads = {}, []
+
+    def one(key, path, args):
+        try:
+            out[key] = {"ok": True, "data": pve_get(path, args)}
+        except Exception as e:
+            out[key] = {"ok": False, "error": str(e)}
+    for key, (path, args) in calls.items():
+        t = threading.Thread(target=one, args=(key, path, args), daemon=True)
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join(45)
+    return out
+
+
+def q_pve_get(p):
+    return pve_get(p.get("path"), p.get("args") or {})
+
+
+def q_pve_many(p):
+    calls = p.get("calls") or {}
+    if not isinstance(calls, dict) or len(calls) > 12:
+        raise ValueError("calls must be a map of at most 12 reads")
+    clean = {}
+    for k, c in calls.items():
+        if not re.match(r"^[a-z0-9_.:-]{1,40}$", str(k)) or not isinstance(c, dict):
+            raise ValueError("bad call key")
+        clean[k] = (c.get("path"), c.get("args") or {})
+    return _pve_many(clean)
+
+
 QUERIES = {
     "apt.search": q_apt_search,
     "apt.policy": q_apt_policy,
@@ -1037,6 +1208,8 @@ QUERIES = {
     "apt.list":   q_apt_list,
     "apt.plan":   q_apt_plan,
     "pveam.catalog": q_pveam_catalog,
+    "pve.get": q_pve_get,
+    "pve.many": q_pve_many,
 }
 
 
@@ -1589,6 +1762,9 @@ ACTIONS = {
     "tunnel.ingress":  act_tunnel_ingress,
     "service.docker":  act_service_docker,
     "service.ct":      act_service_ct,
+    "pve.guest":       act_pve_guest,
+    "pve.snapshot":    act_pve_snapshot,
+    "pve.backup":      act_pve_backup,
     "update.docker":  act_update_docker,
     "update.apt":     act_update_apt,
     "update.arr":     act_update_arr,

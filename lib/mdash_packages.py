@@ -202,7 +202,7 @@ background:var(--card);color:var(--fg);font-size:13px}
 .pk table{width:100%;border-collapse:collapse}
 .pk td,.pk th{text-align:left;padding:9px 10px;border-bottom:1px solid var(--line);
 font-size:13px;vertical-align:top}
-.pk th{font-size:11px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}
+.pk th{font-size:13px;text-transform:none;letter-spacing:0;color:var(--muted)}
 .pk tr.p{cursor:pointer}
 .pk tr.p:hover{background:var(--bg)}
 .pk .nm{font-weight:600}

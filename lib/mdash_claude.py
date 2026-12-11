@@ -1190,7 +1190,7 @@ CSS = """
 #stream{background:var(--card);border:1px solid var(--line);border-radius:8px;
   padding:12px;height:60vh;overflow:auto}
 .ev{margin-bottom:12px;font-size:13.5px;line-height:1.55}
-.ev .who{font-size:11px;text-transform:uppercase;letter-spacing:.06em;
+.ev .who{font-size:13px;text-transform:none;letter-spacing:0;
   color:var(--muted);margin-bottom:3px}
 .ev.user .bd{background:color-mix(in srgb,var(--accent) 12%,transparent);
   border:1px solid color-mix(in srgb,var(--accent) 35%,transparent);
@@ -1217,7 +1217,7 @@ CSS = """
   border:1px dashed color-mix(in srgb,var(--accent) 40%,transparent);
   border-radius:8px;padding:7px 10px}
 .qmsg .qt{flex:1;white-space:pre-wrap;overflow-wrap:anywhere;color:var(--muted)}
-.qmsg .qn{font-size:11px;text-transform:uppercase;letter-spacing:.06em;
+.qmsg .qn{font-size:13px;text-transform:none;letter-spacing:0;
   color:var(--muted);flex:none;padding-top:2px}
 .qmsg .qx{background:none;border:0;color:var(--muted);cursor:pointer;font:inherit;
   font-size:15px;line-height:1;padding:0 2px;flex:none}
@@ -1292,8 +1292,8 @@ CSS = """
 .pane{background:var(--card);border:1px solid var(--line);
   border-radius:var(--r);box-shadow:var(--shadow);padding:10px 12px;
   font-size:12px}
-.pane h3{margin:0 0 7px;font-size:11px;text-transform:uppercase;
-  letter-spacing:.06em;color:var(--muted);font-weight:600}
+.pane h3{margin:0 0 7px;font-size:13px;text-transform:none;
+  letter-spacing:0;color:var(--muted);font-weight:600}
 .trow{display:flex;gap:7px;align-items:baseline;padding:4px 0;
   border-top:1px solid var(--line)}
 .trow:first-of-type{border-top:0}

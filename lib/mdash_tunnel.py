@@ -764,7 +764,7 @@ CSS = """
   border:1px solid var(--line);border-radius:8px;overflow:hidden}
 .tun th,.tun td{text-align:left;padding:9px 11px;border-bottom:1px solid var(--line);
   font-size:13px;vertical-align:middle}
-.tun th{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.tun th{font-size:13px;text-transform:none;letter-spacing:0;color:var(--muted)}
 .tun tr:last-child td{border-bottom:0}
 .tun td.svc{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px}
 /* Each route is shown as the service it publishes. The initial sits behind the
@@ -781,8 +781,8 @@ CSS = """
 .tun .tico img{width:100%;height:100%;object-fit:contain;padding:4px;
   position:absolute;inset:0}
 .tun .hostmeta{min-width:0}
-.tun .svcname{display:block;font-size:11px;color:var(--muted);
-  text-transform:uppercase;letter-spacing:.05em}
+.tun .svcname{display:block;font-size:13px;color:var(--muted);
+  text-transform:none;letter-spacing:0}
 .tun a.host{color:var(--accent);text-decoration:none;font-weight:600}
 .tun a.host:hover{text-decoration:underline}
 .pill{display:inline-block;font-size:11px;border-radius:999px;padding:1px 8px;

@@ -44,6 +44,9 @@ import mdash_usage                                     # noqa: E402
 import mdash_tunnel                                    # noqa: E402
 import mdash_usersync                                  # noqa: E402
 import mdash_addons                                    # noqa: E402
+import mdash_ui                                        # noqa: E402
+import mdash_pve                                       # noqa: E402
+import mdash_home                                      # noqa: E402
 import mdash_proxy                                     # noqa: E402
 import mdash_packages                                  # noqa: E402
 import mdash_fleet                                     # noqa: E402
@@ -297,7 +300,8 @@ def _jf_get(path, timeout=20):
     try:
         r = subprocess.run(
             ["curl", "-sf", "--max-time", str(max(4, timeout - 4)),
-             "-H", f"X-Emby-Token: {key}", f"{jellyfin_base()}{path}"],
+             "-H", "%s: %s" % mdash_usersync.jellyfin_auth(key),
+             f"{jellyfin_base()}{path}"],
             capture_output=True, text=True, timeout=timeout)
         if r.returncode != 0 or not r.stdout:
             return None
@@ -606,83 +610,83 @@ CSS = """
    the pages drift apart, so edit it in one file and copy it to the other:
      diff <(sed -n '/SHARED CORE ===/,/END SHARED CORE/p' media-dashboard.py) \
           <(sed -n '/SHARED CORE ===/,/END SHARED CORE/p' media-dashboard-web.py)
+   The sidebar's own CSS lives in mdash_ui.py and travels with the nav.
    ========================================================================= */
-:root{--bg:#f6f7f9;--card:#fff;--fg:#14161a;--muted:#6b7280;--line:#e5e7eb;
---ok:#16a34a;--warn:#d97706;--bad:#dc2626;--accent:#4f46e5;
---pad:24px;--gap:16px;--r:12px;--maxw:1900px;
---shadow:0 1px 2px rgba(16,24,40,.04),0 1px 3px rgba(16,24,40,.06)}
-@media (prefers-color-scheme:dark){:root:not([data-theme=light]){
---bg:#0d1117;--card:#161b22;--fg:#e6edf3;--muted:#8b949e;--line:#30363d;
---ok:#3fb950;--warn:#d29922;--bad:#f85149;--accent:#818cf8;
---shadow:0 1px 2px rgba(0,0,0,.28),0 1px 3px rgba(0,0,0,.22)}}
-/* One knob drives the page rhythm: gutters and gaps shrink with the viewport. */
+@font-face{font-family:"Plex";font-weight:400;font-display:swap;src:url(/assets/font/plex-400.woff2) format("woff2")}
+@font-face{font-family:"Plex";font-weight:500;font-display:swap;src:url(/assets/font/plex-500.woff2) format("woff2")}
+@font-face{font-family:"Plex";font-weight:600 700;font-display:swap;src:url(/assets/font/plex-600.woff2) format("woff2")}
+/* Steel and slate. Cobalt is the only interactive colour; Proxmox orange is
+   reserved for the brand mark, so status colours never compete with it. */
+:root{color-scheme:light;
+--bg:#eef1f4;--card:#fff;--sunk:#e6eaef;--fg:#16202a;--muted:#5b6773;--line:#d9dfe6;
+--ok:#1f9d55;--warn:#b7791f;--bad:#d64545;--accent:#2f5bea;--brand:#e57000;
+--rail:#1b2530;--plate:#232f3b;--rail-fg:#f2f5f8;--rail-fg2:#c5ced8;--rail-mut:#8593a1;
+--rail-line:#2e3b48;--rail-hov:#26323e;--rail-on:#2c3a48;
+--pad:24px;--gap:14px;--r:10px;--maxw:1900px;
+--shadow:0 1px 0 rgba(22,32,42,.04)}
+:root[data-theme=dark]{color-scheme:dark;
+--bg:#151b22;--card:#1c242d;--sunk:#121820;--fg:#e4e9ee;--muted:#8d99a6;--line:#2a3440;
+--ok:#3cc47c;--warn:#e0a43a;--bad:#f06a6a;--accent:#6a88fa;--brand:#ff8a2a;
+--rail:#10161d;--plate:#18212a;--rail-fg:#eef2f6;--rail-fg2:#b9c3ce;--rail-mut:#7a8794;
+--rail-line:#232d38;--rail-hov:#1a232c;--rail-on:#222c37;--shadow:none}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;
+--bg:#151b22;--card:#1c242d;--sunk:#121820;--fg:#e4e9ee;--muted:#8d99a6;--line:#2a3440;
+--ok:#3cc47c;--warn:#e0a43a;--bad:#f06a6a;--accent:#6a88fa;--brand:#ff8a2a;
+--rail:#10161d;--plate:#18212a;--rail-fg:#eef2f6;--rail-fg2:#b9c3ce;--rail-mut:#7a8794;
+--rail-line:#232d38;--rail-hov:#1a232c;--rail-on:#222c37;--shadow:none}}
 @media (max-width:900px){:root{--pad:14px;--gap:12px}}
-@media (max-width:520px){:root{--pad:11px;--r:10px}}
+@media (max-width:520px){:root{--pad:12px;--r:9px}}
 *{box-sizing:border-box}
-/* The width cap lives on body, not .wrap: only four of the eleven pages wrap
-   their content in one, and on an ultrawide monitor the rest would otherwise
-   stretch a six-column table across the whole screen. */
 body{margin:0 auto;padding:var(--pad);max-width:calc(var(--maxw) + var(--pad)*2);
 background:var(--bg);color:var(--fg);
-font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
--webkit-text-size-adjust:100%}
+font:15px/1.55 "Plex",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+font-feature-settings:"ss02";-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%}
 .wrap{max-width:none;margin:0}
-h1{font-size:clamp(19px,3.4vw,23px);margin:0 0 4px;letter-spacing:-.01em}
-.sub{color:var(--muted);font-size:13px;margin-bottom:20px}
+button,input,select,textarea{font-family:inherit}
+h1{font-size:clamp(22px,3vw,28px);font-weight:600;margin:4px 0 4px;letter-spacing:-.02em;line-height:1.2}
+.sub{color:var(--muted);font-size:14px;margin-bottom:22px;max-width:78ch}
 a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
-.banner{border-radius:var(--r);padding:10px 14px;margin-bottom:16px;font-size:13px;
-background:color-mix(in srgb,var(--warn) 14%,transparent);
-border:1px solid color-mix(in srgb,var(--warn) 40%,transparent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.banner{border-radius:var(--r);padding:10px 14px;margin-bottom:16px;font-size:14px;
+background:color-mix(in srgb,var(--warn) 12%,var(--card));
+border:1px solid color-mix(in srgb,var(--warn) 35%,transparent)}
 
-/* Nav: a floating bar that follows you down the page on desktop, and one
-   swipeable row on phones (nine links wrapped to three rows before). */
-.nav{position:sticky;top:8px;z-index:40;display:flex;gap:6px;align-items:center;
-margin:0 0 18px;padding:8px;border:1px solid var(--line);border-radius:var(--r);
-background:color-mix(in srgb,var(--card) 88%,transparent);box-shadow:var(--shadow);
--webkit-backdrop-filter:blur(12px) saturate(1.4);
-backdrop-filter:blur(12px) saturate(1.4);flex-wrap:wrap}
-.nav a{display:inline-flex;align-items:center;min-height:34px;padding:0 13px;
-border-radius:8px;border:1px solid var(--line);background:var(--card);
-font-size:13px;font-weight:500;color:var(--accent);text-decoration:none;
-white-space:nowrap}
-.nav a:hover{text-decoration:none;border-color:var(--accent)}
+/* The old top bar. nav() now returns the sidebar instead, but a page that
+   still builds its own .nav row keeps working. */
+.nav{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 18px}
+.nav a{display:inline-flex;align-items:center;min-height:34px;padding:0 12px;
+border-radius:7px;border:1px solid var(--line);background:var(--card);font-size:14px}
 .nav a.on{background:var(--accent);color:#fff;border-color:var(--accent)}
 .nav .sp{flex:1}
-.nav .who{font-size:12px;color:var(--muted);padding:0 8px;white-space:nowrap}
-@media (max-width:820px){
-.nav{flex-wrap:nowrap;overflow-x:auto;overscroll-behavior-x:contain;top:0;
-border-radius:0;border-width:0 0 1px;box-shadow:none;
-margin:calc(var(--pad)*-1) calc(var(--pad)*-1) 14px;padding:8px var(--pad);
-scrollbar-width:none;-ms-overflow-style:none}
-.nav::-webkit-scrollbar{display:none}
-.nav a{flex:0 0 auto}
-.nav .sp,.nav .who{display:none}}
 
-/* Stat cards */
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));
-gap:var(--gap);margin-bottom:20px}
+/* Panels */
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));
+gap:var(--gap);margin-bottom:22px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
-padding:14px;box-shadow:var(--shadow)}
-.card h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 10px}
-.kv{display:flex;justify-content:space-between;gap:12px;padding:3px 0;font-size:13px}
+padding:16px;box-shadow:var(--shadow)}
+.card h2{font-size:14px;font-weight:600;color:var(--fg);margin:0 0 10px;letter-spacing:0}
+.kv{display:flex;justify-content:space-between;gap:12px;padding:3px 0;font-size:14px}
 .kv span:first-child{color:var(--muted)}
 .kv span:last-child{text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.bar{height:5px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:6px}
-.bar i{display:block;height:100%;background:var(--accent)}
+.bar{height:6px;background:var(--sunk);border-radius:3px;overflow:hidden;margin-top:6px}
+.bar i{display:block;height:100%;background:var(--accent);border-radius:3px}
 .bar i.warn{background:var(--warn)} .bar i.bad{background:var(--bad)}
 
 /* Tables */
 .tablewrap{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
 overflow-x:auto;box-shadow:var(--shadow)}
-table{border-collapse:collapse;width:100%;font-size:14px}
-th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.06em;
-color:var(--muted);font-weight:600;padding:10px 14px;border-bottom:1px solid var(--line)}
+table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th{text-align:left;font-size:13px;font-weight:500;color:var(--muted);
+padding:10px 14px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--sunk) 45%,var(--card))}
 td{padding:10px 14px;border-bottom:1px solid var(--line);white-space:nowrap}
 tr:last-child td{border-bottom:none}
-.pill{display:inline-block;padding:2px 9px;border-radius:20px;font-size:12px;font-weight:600}
-.pill.ok{background:color-mix(in srgb,var(--ok) 16%,transparent);color:var(--ok)}
-.pill.warn{background:color-mix(in srgb,var(--warn) 16%,transparent);color:var(--warn)}
-.pill.bad{background:color-mix(in srgb,var(--bad) 16%,transparent);color:var(--bad)}
+tbody tr:hover td,table tr:not(.hd):hover>td{background:color-mix(in srgb,var(--sunk) 35%,transparent)}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:1px 9px 1px 8px;border-radius:20px;
+font-size:12px;font-weight:500;line-height:20px}
+.pill::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.pill.ok{background:color-mix(in srgb,var(--ok) 13%,transparent);color:var(--ok)}
+.pill.warn{background:color-mix(in srgb,var(--warn) 15%,transparent);color:var(--warn)}
+.pill.bad{background:color-mix(in srgb,var(--bad) 13%,transparent);color:var(--bad)}
 .ver{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
 
 /* Below 760px a six-column table can only be read by dragging it sideways, so
@@ -696,22 +700,17 @@ table.resp tr:last-child{border-bottom:0}
 table.resp td{padding:2px 0;border:0;white-space:normal;overflow-wrap:anywhere;
 display:flex;gap:14px;align-items:baseline;justify-content:space-between}
 table.resp td[data-label]::before{content:attr(data-label);color:var(--muted);
-font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;
-flex:0 0 auto}
+font-size:13px;font-weight:500;flex:0 0 auto}
 table.resp td:empty{display:none}
 table.resp td:first-child,table.resp td[colspan]{display:block;font-size:15px}
 table.resp td:first-child{margin-bottom:5px}
 table.resp td .bar{flex:1;min-width:70px;margin-top:0}
-/* Header-less tables (credentials) have nothing to label - just let them wrap. */
 table.wrapcells td{white-space:normal;overflow-wrap:anywhere}}
 
 /* Touch input: 16px keeps iOS Safari from zooming the page on focus, and
    finger-sized hit areas replace the 24px-tall mouse buttons.
-   The :not() pairs are load-bearing, not decoration. A bare `input` selector
-   scores (0,0,1) and loses to every class rule in this file and the page CSS
-   that follows it (.fi is 14px, .tools input is 13px), so the anti-zoom rule
-   silently did nothing on most pages. Two :not() clauses lift each selector to
-   (0,2,1), which outranks any single-class rule. Keep them. */
+   The :not() pairs are load-bearing, not decoration: they lift each selector
+   to (0,2,1), which outranks any single-class rule in the page CSS. Keep them. */
 @media (pointer:coarse){
 input:not([type=checkbox]):not([type=radio]),
 select:not([multiple]):not([size]),
@@ -720,7 +719,7 @@ button:not(.carobtn),.nav a,.fb{min-height:40px}}
 /* ===== END SHARED CORE ===== */
 
 /* ===== pages served by this file only ===== */
-.sec{margin:22px 0 8px;font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+.sec{margin:22px 0 8px;font-size:13px;text-transform:none;letter-spacing:0;color:var(--muted)}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px;
 background:var(--bg);padding:1px 6px;border-radius:5px;border:1px solid var(--line)}
 .fi{padding:7px 10px;border:1px solid var(--line);border-radius:7px;
@@ -747,7 +746,7 @@ FILES_CSS = """
 .fm.withprev{grid-template-columns:260px minmax(0,1fr) 380px}
 @media (max-width:1100px){.fm,.fm.withprev{grid-template-columns:1fr}}
 .pane{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
-.pane h2{margin:0;font-size:11px;text-transform:uppercase;letter-spacing:.06em;
+.pane h2{margin:0;font-size:13px;text-transform:none;letter-spacing:0;
 color:var(--muted);padding:10px 14px;border-bottom:1px solid var(--line)}
 .tree{max-height:70vh;overflow:auto;padding:6px 0;font-size:14px}
 .tree ul{list-style:none;margin:0;padding-left:14px}
@@ -1347,7 +1346,8 @@ JOB_ACTIONS = {"update.docker", "update.apt", "update.arr", "update.host",
                "template.download", "dashboard.check",
                "dashboard.update", "postinstall.run",
                "transfer.start", "transfer.pause", "transfer.resume",
-               "transfer.cancel", "transfer.dismiss"}
+               "transfer.cancel", "transfer.dismiss",
+               "pve.guest", "pve.snapshot", "pve.backup"}
 
 SOURCES_FILE = "/etc/media-dashboard/sources.json"
 
@@ -1518,13 +1518,11 @@ def service_icon_map():
 
 
 def decorate_status(page):
-    """Graft icons onto the generated status page.
+    """Graft icons onto the generated Overview page.
 
-    The collector writes plain tables with no ids, and it has no notion of the
-    icon sprite the graph draws from. Rather than duplicate that sprite into
-    the collector, the markup is decorated here at serve time: tables are
-    matched by their first header cell, so a column being added or reordered
-    upstream degrades to no icons rather than to mangled HTML.
+    The collector has no notion of the icon sprite the graph draws from, so it
+    leaves <span class="sic" data-k=".." data-n=".."> placeholders and they are
+    filled here at serve time. An unknown name degrades to the generic glyph.
     """
     icons = service_icon_map()
 
@@ -1547,39 +1545,29 @@ def decorate_status(page):
                 + '" onload="this.previousElementSibling.style.visibility=\'hidden\'"'
                   ' onerror="this.remove()"></span>')
 
-    def fix_table(m):
-        t = m.group(0)
-        h = re.search(r"<th[^>]*>(.*?)</th>", t, re.S)
-        first = re.sub(r"<[^>]*>", "", h.group(1)).strip() if h else ""
-        if first == "Service":
-            return re.sub(
-                r"<tr><td><b>(.*?)</b>",
-                lambda r: "<tr><td><b>"
-                          + svc_ico(re.sub(r"<[^>]*>", "", r.group(1)).strip())
-                          + r.group(1) + "</b>", t)
-        if first == "Container":
-            return re.sub(r"<tr><td>([0-9]+ )",
-                          lambda r: "<tr><td>" + ico("lxc") + r.group(1), t)
-        if "disk" in first.lower():
-            return re.sub(r"<tr><td><b>",
-                          "<tr><td><b>" + ico("disk"), t)
-        return t
+    def sic(m):
+        kind, name = m.group(1), html.unescape(m.group(2))
+        return svc_ico(name) if kind == "svc" else ico(name)
 
-    page = re.sub(r"<table[^>]*>.*?</table>", fix_table, page, flags=re.S)
-    page = page.replace("<h2>Host</h2>", "<h2>" + ico("proxmox") + "Host</h2>")
-    page = re.sub(r"<h2>(GPU [0-9]+)</h2>",
-                  lambda m: "<h2>" + ico("nvidia") + m.group(1) + "</h2>", page)
-    return page
+    # The collector marks where an icon goes; it does not know the sprite.
+    return re.sub(r'<span class="sic" data-k="(svc|sym)" data-n="([^"]*)"></span>',
+                  sic, page)
 
 
 STATUS_CTL_JS = """
 <style>
-.sctl{display:flex;gap:5px;flex-wrap:wrap}
-.sctl button{padding:4px 11px;border-radius:6px;border:1px solid var(--line);
-background:var(--card);color:var(--fg);font-size:11px;font-weight:600;cursor:pointer}
-.sctl button:hover{border-color:var(--accent)}
-.sctl button.stop{color:var(--bad);border-color:color-mix(in srgb,var(--bad) 45%,transparent)}
-@media (pointer:coarse){.sctl button{min-height:38px;padding:0 14px;font-size:13px;flex:1}}
+.sctl{position:relative}
+.sctl summary{list-style:none;cursor:pointer;width:28px;height:26px;display:grid;place-items:center;
+border-radius:6px;color:var(--muted);font-size:18px;line-height:1;user-select:none}
+.sctl summary::-webkit-details-marker{display:none}
+.sctl summary:hover,.sctl[open] summary{background:var(--sunk);color:var(--fg)}
+.sctl .menu{position:absolute;right:0;top:30px;z-index:30;min-width:130px;padding:4px;
+background:var(--card);border:1px solid var(--line);border-radius:8px;box-shadow:0 10px 30px rgba(10,16,24,.16)}
+.sctl .menu button{display:block;width:100%;text-align:left;padding:7px 10px;border:0;border-radius:6px;
+background:none;color:var(--fg);font-size:14px;cursor:pointer}
+.sctl .menu button:hover{background:var(--sunk)}
+.sctl .menu button.stop{color:var(--bad)}
+@media (pointer:coarse){.sctl summary{width:38px;height:34px}.sctl .menu button{min-height:40px}}
 @media (max-width:760px){table.resp td.sctlcell{display:block;margin-top:8px}
 table.resp td.sctlcell::before{display:none}
 /* Rows the collector offers no control for get an empty cell - collapse it,
@@ -1621,44 +1609,29 @@ var S=__SCTL__, SJOB=null;
 function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 
-// The collector writes plain tables with no ids, so rows are matched by their
-// header row instead. Anything unrecognised is simply left alone.
-function tableFor(first){
-  var ts=document.querySelectorAll('table');
-  for(var i=0;i<ts.length;i++){
-    var th=ts[i].querySelectorAll('tr th');
-    if(th.length&&th[0].textContent.trim()===first)return ts[i];
-  }
-  return null;
+// The collector marks every controllable item with data-ctl ("svc:<name>" or
+// "ct:<id>") and leaves an empty .ctl slot in it. Called again after the
+// page's in-place refresh swaps the markup.
+function decorate(){
+  document.querySelectorAll('[data-ctl]').forEach(function(el){
+    var id=el.getAttribute('data-ctl'),slot=el.querySelector('.ctl');
+    if(!slot||slot.childNodes.length)return;
+    if(id.indexOf('svc:')===0&&!S.ctl[id])return;
+    var running=el.getAttribute('data-running')==='1';
+    var ops=running?[['restart','Restart',''],['stop','Stop','stop']]:[['start','Start','']];
+    // Behind a small menu: a page of always-visible Stop buttons invites a
+    // misclick, and it crowded every tile.
+    var dd=document.createElement('details');dd.className='sctl';
+    dd.innerHTML='<summary aria-label="Actions" title="Actions">&#8943;</summary><div class="menu"></div>';
+    var menu=dd.querySelector('.menu');
+    ops.forEach(function(o){var b=document.createElement('button');b.type='button';
+      b.textContent=o[1];if(o[2])b.className=o[2];
+      b.onclick=function(){dd.open=false;window.__sop(id,o[0]);};menu.appendChild(b);});
+    slot.appendChild(dd);
+  });
 }
-function addCol(tbl,pick){
-  if(!tbl)return;
-  var rows=tbl.querySelectorAll('tr');
-  for(var i=0;i<rows.length;i++){
-    var r=rows[i];
-    if(i===0){var h=document.createElement('th');h.textContent='';r.appendChild(h);continue;}
-    var cells=r.querySelectorAll('td'); if(!cells.length)continue;
-    var info=pick(cells[0].textContent.trim(),r);
-    var td=document.createElement('td');
-    td.className='sctlcell';
-    if(info){
-      var running=(r.textContent.indexOf('running')>=0)||
-        (r.querySelector('.pill.ok')!==null);
-      td.innerHTML='<div class="sctl">'
-        +'<button onclick="__sop(\\''+info.id+'\\',\\'restart\\')">Restart</button>'
-        +(running?'<button class="stop" onclick="__sop(\\''+info.id+'\\',\\'stop\\')">Stop</button>'
-                 :'<button onclick="__sop(\\''+info.id+'\\',\\'start\\')">Start</button>')
-        +'</div>';
-    }
-    r.appendChild(td);
-  }
-}
-addCol(tableFor('Service'),function(name){
-  var id='svc:'+name; return S.ctl[id]?{id:id}:null;
-});
-addCol(tableFor('Container'),function(name){
-  var m=name.match(/^([0-9]+)/); return m?{id:'ct:'+m[1]}:null;
-});
+document.addEventListener('click',function(e){document.querySelectorAll('details.sctl[open]').forEach(function(d){if(!d.contains(e.target))d.open=false;});});
+window.ovDecorate=decorate;decorate();
 
 function sbox(h){document.getElementById('sbox').innerHTML=h;
   document.getElementById('smod').className='smod on';}
@@ -2446,7 +2419,7 @@ background:var(--card);color:var(--fg);font-size:13px;font-weight:500;cursor:poi
 .tp{display:grid;grid-template-columns:minmax(0,1fr) 330px;gap:14px;align-items:start}
 @media (max-width:1100px){.tp{grid-template-columns:1fr}}
 .pane{background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden}
-.pane h2{margin:0;font-size:11px;text-transform:uppercase;letter-spacing:.06em;
+.pane h2{margin:0;font-size:13px;text-transform:none;letter-spacing:0;
 color:var(--muted);padding:10px 14px;border-bottom:1px solid var(--line)}
 .tb{display:flex;gap:6px;flex-wrap:wrap;padding:9px 14px;border-bottom:1px solid var(--line);
 align-items:center}
@@ -2467,7 +2440,7 @@ cursor:pointer;padding:3px 8px;border:1px solid var(--line);border-radius:20px}
 .blabel{font:700 12.5px ui-sans-serif,system-ui,sans-serif;fill:var(--fg)}
 .elabel{font:10px ui-sans-serif,system-ui,sans-serif;fill:var(--muted)}
 .zlabel{font:600 10.5px ui-sans-serif,system-ui,sans-serif;fill:var(--muted);
-letter-spacing:.09em;text-transform:uppercase}
+letter-spacing:0;text-transform:none}
 .hit{cursor:pointer}
 .dim{opacity:.14}
 .det{padding:12px 14px;font-size:13px;max-height:34vh;overflow:auto}
@@ -3072,8 +3045,8 @@ function detail(id){
   });
   var rel=DATA.edges.filter(function(e){return e.from===id||e.to===id;});
   if(rel.length){
-    h+='<div style="margin:12px 0 4px;font-size:11px;text-transform:uppercase;'+
-       'letter-spacing:.06em;color:var(--muted)">Connections</div>';
+    h+='<div style="margin:12px 0 4px;font-size:13px;text-transform:none;'+
+       'letter-spacing:0;color:var(--muted)">Connections</div>';
     rel.forEach(function(e){
       var other=(e.from===id)?e.to:e.from, o=LAY.byId[other];
       h+='<div class="kv"><b>'+((e.from===id)?'&rarr; ':'&larr; ')+
@@ -3367,78 +3340,59 @@ setInterval(load,60000);
 
 
 def nav(active, user=None, admin=False):
-    def a(href, label):
-        cls = ' class="on"' if href == active else ""
-        return f'<a href="{href}"{cls}>{label}</a>'
-    out = '<div class="nav">' + a("/", "Status")
-    out += a("/catalog", "Catalog")
-    out += a("/topology", "Topology")
-    out += a("/fleet", "Fleet")
-    # Only offered once something is plugged in - an empty page is worse than
-    # no link, and a non-admin may see fewer add-ons than an admin does.
-    if mdash_addons.has_visible(admin):
-        out += a("/addons", "Dashboards")
-    if admin:
-        out += a("/appstore", "App store")
-    if admin:
-        out += a("/credentials", "Credentials")
-    out += a("/files", "Files")
-    if admin:
-        out += a("/users", "Users")
-    if admin:
-        out += a("/usersync", "User sync")
-    if admin:
-        out += a("/tmux", "Terminal")
-    if admin:
-        out += a("/claude", "Claude")
-    if admin:
-        out += a("/usage", "Usage")
-    if admin:
-        out += a("/tunnel", "Routing")
-    if admin:
-        out += a("/settings", "Settings")
-    out += '<span class="sp"></span>'
-    if user:
-        # .nav .who hides this on phones - the link row needs the width more.
-        out += f'<span class="who">{html.escape(user)}</span>'
-    return out + '<a href="/logout">Sign out</a></div>'
+    """The sidebar shell. Lives in mdash_ui so every page, including the
+    collector's static status page, gets the same one with its own CSS."""
+    return mdash_ui.sidebar(active, user, admin,
+                            has_addons=mdash_addons.has_visible(admin))
 
 
 LOGIN_PAGE = """<!doctype html>
-<meta charset="utf-8"><title>Media stack</title>
+<meta charset="utf-8"><title>Sign in - __HOST__</title>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme:light)">
-<meta name="theme-color" content="#0d1117" media="(prefers-color-scheme:dark)">
 <style>
-:root{--bg:#f6f7f9;--card:#fff;--fg:#14161a;--muted:#6b7280;--line:#e5e7eb;
---accent:#4f46e5;--bad:#dc2626;}
-@media (prefers-color-scheme:dark){:root{--bg:#0d1117;--card:#161b22;--fg:#e6edf3;
---muted:#8b949e;--line:#30363d;--accent:#818cf8;--bad:#f85149;}}
+@font-face{font-family:"Plex";font-weight:400;src:url(/assets/font/plex-400.woff2) format("woff2")}
+@font-face{font-family:"Plex";font-weight:600;src:url(/assets/font/plex-600.woff2) format("woff2")}
+:root{--bg:#eef1f4;--card:#fff;--fg:#16202a;--muted:#5b6773;--line:#d9dfe6;
+--accent:#2f5bea;--bad:#d64545;--ok:#1f9d55;--rail:#1b2530;--brand:#e57000}
+@media (prefers-color-scheme:dark){:root{--bg:#151b22;--card:#1c242d;--fg:#e4e9ee;
+--muted:#8d99a6;--line:#2a3440;--accent:#6a88fa;--bad:#f06a6a;--ok:#3cc47c;--rail:#10161d;--brand:#ff8a2a}}
 *{box-sizing:border-box}
 body{margin:0;min-height:100vh;min-height:100dvh;display:grid;place-items:center;
 padding:16px;background:var(--bg);color:var(--fg);-webkit-text-size-adjust:100%;
-font:15px/1.5 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-.card{background:var(--card);border:1px solid var(--line);border-radius:12px;
-padding:clamp(20px,5vw,28px);width:min(380px,100%)}
-h1{font-size:18px;margin:0 0 4px}
-p.sub{color:var(--muted);font-size:13px;margin:0 0 20px}
-label{display:block;font-size:12px;text-transform:uppercase;letter-spacing:.06em;
-color:var(--muted);margin-bottom:6px}
+font:15px/1.5 "Plex",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.box{width:min(400px,100%);border-radius:14px;overflow:hidden;border:1px solid var(--line);
+background:var(--card);box-shadow:0 20px 50px rgba(10,16,24,.12)}
+.plate{background:var(--rail);color:#f2f5f8;padding:22px 26px 20px}
+.brand{display:flex;align-items:center;gap:10px}
+.mark{width:24px;height:24px;border-radius:6px;background:var(--brand);display:grid;place-items:center}
+.host{font-size:24px;font-weight:600;letter-spacing:-.02em}
+.pv{font-size:13px;color:#8593a1;margin:6px 0 12px}
+.leds{display:flex;flex-wrap:wrap;gap:5px}
+.led{width:22px;height:9px;border-radius:2px;background:#2e3b48}
+.led.running{background:var(--ok)} .led.degraded{background:#e0a43a}
+.led.stopped{background:transparent;outline:1px solid #8593a1;outline-offset:-1px}
+form{padding:24px 26px 26px}
+label{display:block;font-size:13px;font-weight:600;margin-bottom:6px}
 input{width:100%;padding:11px 12px;border:1px solid var(--line);border-radius:8px;
-background:var(--bg);color:var(--fg);font-size:16px}
+background:var(--bg);color:var(--fg);font:inherit;font-size:16px}
 input:focus{outline:2px solid var(--accent);outline-offset:1px}
-button{width:100%;margin-top:16px;padding:12px;border:0;border-radius:8px;
-background:var(--accent);color:#fff;font-size:16px;font-weight:600;cursor:pointer;
+button{width:100%;margin-top:18px;padding:12px;border:0;border-radius:8px;
+background:var(--accent);color:#fff;font:inherit;font-size:16px;font-weight:600;cursor:pointer;
 min-height:46px}
 button:hover{filter:brightness(1.08)}
-.err{margin-top:14px;padding:9px 12px;border-radius:8px;font-size:13px;
-background:color-mix(in srgb,var(--bad) 14%,transparent);
+.err{margin:0 26px 22px;padding:9px 12px;border-radius:8px;font-size:14px;
+background:color-mix(in srgb,var(--bad) 12%,transparent);
 border:1px solid color-mix(in srgb,var(--bad) 40%,transparent);color:var(--bad)}
 </style>
-<div class="card">
-  <h1>Media stack</h1>
-  <p class="sub">pve-tower &middot; sign in to continue</p>
+<div class="box">
+  <div class="plate">
+    <div class="brand"><span class="mark"><svg width="14" height="14" viewBox="0 0 20 20" fill="none"
+      stroke="#fff" stroke-width="2.2" stroke-linecap="round"><path d="M4 4l12 12M16 4L4 16"/></svg></span>
+      <span class="host">__HOST__</span></div>
+    <div class="pv">__SUB__</div>
+    __LEDS__
+  </div>
   <form method="post" action="/login">
     <label for="u">Username</label>
     <input id="u" name="username" type="text" autofocus autocomplete="username"
@@ -3451,113 +3405,64 @@ border:1px solid color-mix(in srgb,var(--bad) 40%,transparent);color:var(--bad)}
 </div>
 """
 
+
+def login_page(err=""):
+    """The sign-in page. It is reachable from the internet through the tunnel,
+    so it carries the host's name and nothing else - no version, no guest
+    count, no state."""
+    host = mdash_ui.plate()[0]
+    return (LOGIN_PAGE.replace("__HOST__", html.escape(host))
+            .replace("__SUB__", "Sign in to continue")
+            .replace("__LEDS__", "")
+            .replace("__ERR__", err))
+
+
 DOWNLOAD_JS = """
 <script>
-function esc(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 async function tick(){
   const el=document.getElementById('downloads'); if(!el) return;
   try{
-    const r=await fetch('/api/downloads',{cache:'no-store'});
-    const d=await r.json();
-    if(d.error){el.innerHTML='<div class="tablewrap"><table><tr><th>Downloads</th></tr>'+
-      '<tr><td>qBittorrent unreachable</td></tr></table></div>';return;}
-    if(!d.items.length){el.innerHTML='<div class="tablewrap"><table><tr><th>Downloads</th></tr>'+
-      '<tr><td style="color:var(--muted)">nothing in the queue</td></tr></table></div>';return;}
-    let h='<div class="tablewrap"><table class="resp"><tr class="hd">'+
-      '<th>Downloading</th><th>State</th>'+
-      '<th>Progress</th><th>Size</th><th>Down</th><th>Up</th><th>ETA</th></tr>';
-    for(const t of d.items){
-      const done=t.progress>=100;
-      h+='<tr><td><b>'+esc(t.name.slice(0,70))+'</b></td>'+
-         '<td data-label="State"><span class="pill '+(done?'ok':'warn')+'">'+
-             esc(t.state)+'</span></td>'+
-         '<td data-label="Progress" style="min-width:170px">'+t.progress+
-             '%<div class="bar"><i style="width:'+
-             Math.min(t.progress,100)+'%"></i></div></td>'+
-         '<td data-label="Size">'+esc(t.size)+'</td>'+
-         '<td data-label="Down">'+esc(t.dlspeed)+'</td>'+
-         '<td data-label="Up">'+esc(t.upspeed)+'</td>'+
-         '<td data-label="ETA">'+esc(t.eta)+'</td></tr>';
-    }
-    el.innerHTML=h+'</table></div>';
+    const d=await (await fetch('/api/downloads',{cache:'no-store'})).json();
+    if(d.error){el.innerHTML='<div class="empty">The dashboard cannot sign in to qBittorrent. '+
+      'Store its login on <a href="/credentials">Credentials</a> to see downloads here.</div>';return;}
+    const act=d.items.filter(t=>t.progress<100), done=d.items.length-act.length;
+    if(!act.length){el.innerHTML='<div class="empty">Nothing is downloading'+
+      (done?'. '+done+' finished torrent'+(done>1?'s are':' is')+' seeding.':'.')+'</div>';return;}
+    el.innerHTML=act.slice(0,10).map(t=>'<div class="dl"><span class="n" title="'+esc(t.name)+'">'+esc(t.name)+
+      '<small>'+esc(t.size)+', '+esc(t.dlspeed)+' down</small></span>'+
+      '<div class="bar"><i style="width:'+Math.min(t.progress,100)+'%"></i></div>'+
+      '<span class="r">'+Math.floor(t.progress)+'%'+(t.eta&&t.eta!=='\\u2014'?'<br>'+esc(t.eta)+' left':'')+'</span></div>').join('')+
+      (act.length>10?'<div class="empty">and '+(act.length-10)+' more</div>':'');
   }catch(e){}
 }
-tick(); setInterval(tick,5000);
+tick(); setInterval(()=>{if(document.visibilityState==='visible')tick()},8000);
 
+let todoAll=false;
 async function todoPost(body){
-  await fetch('/api/todo',{method:'POST',headers:{'Content-Type':'application/json'},
-                           body:JSON.stringify(body)});
+  await fetch('/api/todo',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
   todoDraw();
 }
 async function todoDraw(){
   const el=document.getElementById('todo'); if(!el) return;
   let d; try{ d=await (await fetch('/api/todo',{cache:'no-store'})).json(); }catch(e){ return; }
   const open=d.items.filter(i=>!i.done), done=d.items.filter(i=>i.done);
-  const total=d.items.length, ndone=done.length;
-  let h='<div class="tablewrap"><table class="todo">'+
-        '<tr><th colspan="3">To do'+
-        (total?' <span style="text-transform:none;letter-spacing:0;font-weight:400">('+
-          ndone+' of '+total+' done)</span>':'')+'</th></tr>';
-  h+='<tr><td colspan="3" class="tadd"><form onsubmit="var v=this.t.value;this.t.value=\\'\\';'+
-     'todoPost({action:\\'add\\',text:v});return false">'+
-     '<input name="t" placeholder="add an item…" required>'+
-     '<button type="submit">Add</button>'+
-     '</form></td></tr>';
-  if(!total){
-    h+='<tr><td colspan="3" style="color:var(--muted)">nothing outstanding</td></tr>';
-  }
-  for(const i of open.concat(done)){
-    h+='<tr>'+
-       '<td class="tcheck"><input type="checkbox" id="t'+i.id+'" '+(i.done?'checked':'')+
-         ' onchange="todoPost({action:\\'toggle\\',id:'+i.id+'})"></td>'+
-       '<td class="ttext"><label for="t'+i.id+'"'+
-         (i.done?' class="tdone"':'')+'>'+esc(i.text)+'</label>'+
-         '<span class="tdate">'+esc(i.added||'')+'</span></td>'+
-       '<td class="tdel"><a href="#" onclick="todoPost({action:\\'delete\\',id:'+i.id+
-         '});return false" title="remove">&times;</a></td>'+
-       '</tr>';
-  }
-  el.innerHTML=h+'</table></div>';
+  const n=document.getElementById('todon'); if(n)n.textContent=d.items.length?open.length+' open':'';
+  const keep=el.querySelector('input[name=t]'); const draft=keep?keep.value:'';
+  let h='<form class="tadd" onsubmit="var v=this.t.value.trim();if(v){this.t.value=\\'\\';todoPost({action:\\'add\\',text:v})}return false">'+
+     '<input name="t" placeholder="Add a task" aria-label="New task" maxlength="300"><button type="submit">Add</button></form>';
+  const row=i=>'<div class="ti'+(i.done?' done':'')+'"><input type="checkbox" id="t'+i.id+'" '+(i.done?'checked':'')+
+     ' onchange="todoPost({action:\\'toggle\\',id:'+i.id+'})"><label for="t'+i.id+'">'+esc(i.text)+
+     (i.added?'<small>'+esc(i.added)+'</small>':'')+'</label>'+
+     '<button title="Delete task" aria-label="Delete task" onclick="todoPost({action:\\'delete\\',id:'+i.id+'})">&times;</button></div>';
+  if(!d.items.length) h+='<div class="empty">No tasks. Add one above.</div>';
+  h+=open.map(row).join('');
+  if(done.length) h+=todoAll?done.map(row).join('')+'<button class="tmore" onclick="todoAll=false;todoDraw()">Hide finished</button>'
+                         :'<button class="tmore" onclick="todoAll=true;todoDraw()">Show '+done.length+' finished</button>';
+  el.innerHTML=h;
+  if(draft){const i=el.querySelector('input[name=t]');i.value=draft;}
 }
 todoDraw();
-
-/* A path goes into a double-quoted onclick="", so the JSON quotes have to be
-   HTML-escaped or the attribute ends at the first one and the handler is lost. */
-function arg(s){return esc(JSON.stringify(s));}
-let fbPath=null;
-async function fbGo(p){
-  const el=document.getElementById('filebrowser'); if(!el) return;
-  let d;
-  try{ d=await (await fetch('/api/browse'+(p?('?path='+encodeURIComponent(p)):''),
-                            {cache:'no-store'})).json(); }catch(e){ return; }
-  if(d.error){ el.innerHTML='<div class="tablewrap"><table><tr><th>Files</th></tr>'+
-    '<tr><td>not accessible</td></tr></table></div>'; return; }
-  fbPath=d.path;
-  let roots=d.roots.map(r=>'<a href="#" onclick="fbGo('+arg(r)+');return false">'+
-    esc(r)+'</a>').join(' &middot; ');
-  let h='<div class="tablewrap"><table class="resp">'+
-    '<tr class="hd"><th>Files &mdash; '+esc(d.path)+'</th><th style="width:110px">Size</th>'+
-    '<th style="width:150px">Modified</th></tr>'+
-    '<tr class="fbhead"><td colspan="3"><b>'+esc(d.path)+'</b></td></tr>'+
-    '<tr><td colspan="3" style="font-size:12px;color:var(--muted)">'+roots+'</td></tr>';
-  if(d.parent){
-    h+='<tr><td><a href="#" onclick="fbGo('+arg(d.parent)+
-       ');return false">&larr; up</a></td><td></td><td></td></tr>';
-  }
-  for(const e of d.entries){
-    h+='<tr><td>'+(e.dir
-        ? '<a href="#" onclick="fbGo('+arg(e.path)+');return false">&#128193; '+
-          esc(e.name)+'</a>'
-        : esc(e.name))+
-       '</td><td class="ver" data-label="Size">'+esc(e.size||'—')+'</td>'+
-       '<td class="ver" data-label="Modified">'+esc(e.mtime)+'</td></tr>';
-  }
-  if(!d.entries.length) h+='<tr><td colspan="3" style="color:var(--muted)">empty</td></tr>';
-  if(d.truncated) h+='<tr><td colspan="3" style="color:var(--muted)">'+
-    'listing truncated at 400 entries</td></tr>';
-  el.innerHTML=h+'</table></div>';
-}
-fbGo(null);
 </script>
 """
 
@@ -3922,8 +3827,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         path, qs = u.path, u.query
+        # Fonts. Public: the sign-in page needs them before there is a session.
+        if mdash_ui.handle_get(self, path, qs):
+            return
         if path == "/login":
-            return self.send_body(LOGIN_PAGE.replace("__ERR__", ""))
+            return self.send_body(login_page(""))
         if path == "/logout":
             gone = f"{COOKIE}=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
             return self.redirect("/login", [("Set-Cookie", gone)])
@@ -3969,6 +3877,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         # /credentials and /api/credentials. Admin-only, checked inside.
         if mdash_creds.handle_get(self, path, qs):
+            return
+        # /home - the landing page for everyone. Filters apps by role inside.
+        if mdash_home.handle_get(self, path, qs):
+            return
+        # /proxmox and /api/pve/*. Admin-only, checked inside.
+        if mdash_pve.handle_get(self, path, qs):
             return
         if path == "/api/dashboard/version":
             if not self.is_admin():
@@ -4081,7 +3995,7 @@ class Handler(BaseHTTPRequestHandler):
                 key = mdash_usersync.jellyfin_key()
                 r = subprocess.run(
                     ["curl", "-sf", "--max-time", "10",
-                     "-H", f"X-Emby-Token: {key}",
+                     "-H", "%s: %s" % mdash_usersync.jellyfin_auth(key),
                      f"{jellyfin_base()}/Items/{item}"
                      f"/Images/Primary?maxHeight=450&quality=80"],
                     capture_output=True, timeout=14)
@@ -4238,6 +4152,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         # /api/transfers (card buttons). Checks admin itself.
         if mdash_transfers.handle_post(self, p):
+            return
+        # /api/pve/action. Checks admin itself.
+        if mdash_pve.handle_post(self, p):
             return
         if p in ("/api/dashboard/check", "/api/dashboard/update"):
             if not self.is_admin():
@@ -4646,7 +4563,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_body("<h1>404</h1>", 404)
         if self.locked():
             err = '<div class="err">Too many attempts. Try again in a few minutes.</div>'
-            return self.send_body(LOGIN_PAGE.replace("__ERR__", err), 429)
+            return self.send_body(login_page(err), 429)
         n = int(self.headers.get("Content-Length") or 0)
         if n > 4096:
             return self.send_body("<h1>413</h1>", 413)
@@ -4665,12 +4582,12 @@ class Handler(BaseHTTPRequestHandler):
             max_age = mdash_settings.get("session_hours") * 3600
             cookie = (f"{COOKIE}={make_session(auth, user)}; Path=/; Max-Age={max_age}"
                       f"; HttpOnly; SameSite=Lax{flags}")
-            return self.redirect("/", [("Set-Cookie", cookie)])
+            return self.redirect("/home", [("Set-Cookie", cookie)])
         self.note_fail()
         audit(user or "-", f"login FAILED from {self.client_ip()}")
         time.sleep(1)
         err = '<div class="err">Incorrect password.</div>'
-        return self.send_body(LOGIN_PAGE.replace("__ERR__", err), 401)
+        return self.send_body(login_page(err), 401)
 
 
 if __name__ == "__main__":

@@ -245,7 +245,7 @@ def recently_added(limit=18):
     key = usersync.jellyfin_key()
     if not key:
         return []
-    users = curl_json(f"{base}/Users", headers=f"X-Emby-Token: {key}")
+    users = curl_json(f"{base}/Users", headers="%s: %s" % usersync.jellyfin_auth(key))
     if not users:
         return []
     uid = users[0]["Id"]
@@ -254,7 +254,7 @@ def recently_added(limit=18):
     items = curl_json(
         f"{base}/Users/{uid}/Items/Latest?Limit={limit}"
         f"&Fields=DateCreated,ProductionYear,RunTimeTicks",
-        headers=f"X-Emby-Token: {key}", timeout=12)
+        headers="%s: %s" % usersync.jellyfin_auth(key), timeout=12)
     out = []
     for i in items or []:
         added = (i.get("DateCreated") or "")[:16].replace("T", " ")
@@ -719,7 +719,7 @@ def _service_volumes(keys):
     jk = usersync.jellyfin_key()
     if jk:
         for lib in curl_json(f"{jellyfin_base()}/Library/VirtualFolders",
-                             headers=f"X-Emby-Token: {jk}") or []:
+                             headers="%s: %s" % usersync.jellyfin_auth(jk)) or []:
             for loc in lib.get("Locations") or []:
                 add("Jellyfin", loc, f"library: {lib.get('Name')}")
 
@@ -1296,83 +1296,83 @@ CSS = """
    the pages drift apart, so edit it in one file and copy it to the other:
      diff <(sed -n '/SHARED CORE ===/,/END SHARED CORE/p' media-dashboard.py) \
           <(sed -n '/SHARED CORE ===/,/END SHARED CORE/p' media-dashboard-web.py)
+   The sidebar's own CSS lives in mdash_ui.py and travels with the nav.
    ========================================================================= */
-:root{--bg:#f6f7f9;--card:#fff;--fg:#14161a;--muted:#6b7280;--line:#e5e7eb;
---ok:#16a34a;--warn:#d97706;--bad:#dc2626;--accent:#4f46e5;
---pad:24px;--gap:16px;--r:12px;--maxw:1900px;
---shadow:0 1px 2px rgba(16,24,40,.04),0 1px 3px rgba(16,24,40,.06)}
-@media (prefers-color-scheme:dark){:root:not([data-theme=light]){
---bg:#0d1117;--card:#161b22;--fg:#e6edf3;--muted:#8b949e;--line:#30363d;
---ok:#3fb950;--warn:#d29922;--bad:#f85149;--accent:#818cf8;
---shadow:0 1px 2px rgba(0,0,0,.28),0 1px 3px rgba(0,0,0,.22)}}
-/* One knob drives the page rhythm: gutters and gaps shrink with the viewport. */
+@font-face{font-family:"Plex";font-weight:400;font-display:swap;src:url(/assets/font/plex-400.woff2) format("woff2")}
+@font-face{font-family:"Plex";font-weight:500;font-display:swap;src:url(/assets/font/plex-500.woff2) format("woff2")}
+@font-face{font-family:"Plex";font-weight:600 700;font-display:swap;src:url(/assets/font/plex-600.woff2) format("woff2")}
+/* Steel and slate. Cobalt is the only interactive colour; Proxmox orange is
+   reserved for the brand mark, so status colours never compete with it. */
+:root{color-scheme:light;
+--bg:#eef1f4;--card:#fff;--sunk:#e6eaef;--fg:#16202a;--muted:#5b6773;--line:#d9dfe6;
+--ok:#1f9d55;--warn:#b7791f;--bad:#d64545;--accent:#2f5bea;--brand:#e57000;
+--rail:#1b2530;--plate:#232f3b;--rail-fg:#f2f5f8;--rail-fg2:#c5ced8;--rail-mut:#8593a1;
+--rail-line:#2e3b48;--rail-hov:#26323e;--rail-on:#2c3a48;
+--pad:24px;--gap:14px;--r:10px;--maxw:1900px;
+--shadow:0 1px 0 rgba(22,32,42,.04)}
+:root[data-theme=dark]{color-scheme:dark;
+--bg:#151b22;--card:#1c242d;--sunk:#121820;--fg:#e4e9ee;--muted:#8d99a6;--line:#2a3440;
+--ok:#3cc47c;--warn:#e0a43a;--bad:#f06a6a;--accent:#6a88fa;--brand:#ff8a2a;
+--rail:#10161d;--plate:#18212a;--rail-fg:#eef2f6;--rail-fg2:#b9c3ce;--rail-mut:#7a8794;
+--rail-line:#232d38;--rail-hov:#1a232c;--rail-on:#222c37;--shadow:none}
+@media (prefers-color-scheme:dark){:root:not([data-theme=light]){color-scheme:dark;
+--bg:#151b22;--card:#1c242d;--sunk:#121820;--fg:#e4e9ee;--muted:#8d99a6;--line:#2a3440;
+--ok:#3cc47c;--warn:#e0a43a;--bad:#f06a6a;--accent:#6a88fa;--brand:#ff8a2a;
+--rail:#10161d;--plate:#18212a;--rail-fg:#eef2f6;--rail-fg2:#b9c3ce;--rail-mut:#7a8794;
+--rail-line:#232d38;--rail-hov:#1a232c;--rail-on:#222c37;--shadow:none}}
 @media (max-width:900px){:root{--pad:14px;--gap:12px}}
-@media (max-width:520px){:root{--pad:11px;--r:10px}}
+@media (max-width:520px){:root{--pad:12px;--r:9px}}
 *{box-sizing:border-box}
-/* The width cap lives on body, not .wrap: only four of the eleven pages wrap
-   their content in one, and on an ultrawide monitor the rest would otherwise
-   stretch a six-column table across the whole screen. */
 body{margin:0 auto;padding:var(--pad);max-width:calc(var(--maxw) + var(--pad)*2);
 background:var(--bg);color:var(--fg);
-font:15px/1.55 ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
--webkit-text-size-adjust:100%}
+font:15px/1.55 "Plex",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+font-feature-settings:"ss02";-webkit-font-smoothing:antialiased;-webkit-text-size-adjust:100%}
 .wrap{max-width:none;margin:0}
-h1{font-size:clamp(19px,3.4vw,23px);margin:0 0 4px;letter-spacing:-.01em}
-.sub{color:var(--muted);font-size:13px;margin-bottom:20px}
+button,input,select,textarea{font-family:inherit}
+h1{font-size:clamp(22px,3vw,28px);font-weight:600;margin:4px 0 4px;letter-spacing:-.02em;line-height:1.2}
+.sub{color:var(--muted);font-size:14px;margin-bottom:22px;max-width:78ch}
 a{color:var(--accent);text-decoration:none} a:hover{text-decoration:underline}
-.banner{border-radius:var(--r);padding:10px 14px;margin-bottom:16px;font-size:13px;
-background:color-mix(in srgb,var(--warn) 14%,transparent);
-border:1px solid color-mix(in srgb,var(--warn) 40%,transparent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.banner{border-radius:var(--r);padding:10px 14px;margin-bottom:16px;font-size:14px;
+background:color-mix(in srgb,var(--warn) 12%,var(--card));
+border:1px solid color-mix(in srgb,var(--warn) 35%,transparent)}
 
-/* Nav: a floating bar that follows you down the page on desktop, and one
-   swipeable row on phones (nine links wrapped to three rows before). */
-.nav{position:sticky;top:8px;z-index:40;display:flex;gap:6px;align-items:center;
-margin:0 0 18px;padding:8px;border:1px solid var(--line);border-radius:var(--r);
-background:color-mix(in srgb,var(--card) 88%,transparent);box-shadow:var(--shadow);
--webkit-backdrop-filter:blur(12px) saturate(1.4);
-backdrop-filter:blur(12px) saturate(1.4);flex-wrap:wrap}
-.nav a{display:inline-flex;align-items:center;min-height:34px;padding:0 13px;
-border-radius:8px;border:1px solid var(--line);background:var(--card);
-font-size:13px;font-weight:500;color:var(--accent);text-decoration:none;
-white-space:nowrap}
-.nav a:hover{text-decoration:none;border-color:var(--accent)}
+/* The old top bar. nav() now returns the sidebar instead, but a page that
+   still builds its own .nav row keeps working. */
+.nav{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin:0 0 18px}
+.nav a{display:inline-flex;align-items:center;min-height:34px;padding:0 12px;
+border-radius:7px;border:1px solid var(--line);background:var(--card);font-size:14px}
 .nav a.on{background:var(--accent);color:#fff;border-color:var(--accent)}
 .nav .sp{flex:1}
-.nav .who{font-size:12px;color:var(--muted);padding:0 8px;white-space:nowrap}
-@media (max-width:820px){
-.nav{flex-wrap:nowrap;overflow-x:auto;overscroll-behavior-x:contain;top:0;
-border-radius:0;border-width:0 0 1px;box-shadow:none;
-margin:calc(var(--pad)*-1) calc(var(--pad)*-1) 14px;padding:8px var(--pad);
-scrollbar-width:none;-ms-overflow-style:none}
-.nav::-webkit-scrollbar{display:none}
-.nav a{flex:0 0 auto}
-.nav .sp,.nav .who{display:none}}
 
-/* Stat cards */
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(230px,100%),1fr));
-gap:var(--gap);margin-bottom:20px}
+/* Panels */
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(240px,100%),1fr));
+gap:var(--gap);margin-bottom:22px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
-padding:14px;box-shadow:var(--shadow)}
-.card h2{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin:0 0 10px}
-.kv{display:flex;justify-content:space-between;gap:12px;padding:3px 0;font-size:13px}
+padding:16px;box-shadow:var(--shadow)}
+.card h2{font-size:14px;font-weight:600;color:var(--fg);margin:0 0 10px;letter-spacing:0}
+.kv{display:flex;justify-content:space-between;gap:12px;padding:3px 0;font-size:14px}
 .kv span:first-child{color:var(--muted)}
 .kv span:last-child{text-align:right;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
-.bar{height:5px;background:var(--line);border-radius:3px;overflow:hidden;margin-top:6px}
-.bar i{display:block;height:100%;background:var(--accent)}
+.bar{height:6px;background:var(--sunk);border-radius:3px;overflow:hidden;margin-top:6px}
+.bar i{display:block;height:100%;background:var(--accent);border-radius:3px}
 .bar i.warn{background:var(--warn)} .bar i.bad{background:var(--bad)}
 
 /* Tables */
 .tablewrap{background:var(--card);border:1px solid var(--line);border-radius:var(--r);
 overflow-x:auto;box-shadow:var(--shadow)}
-table{border-collapse:collapse;width:100%;font-size:14px}
-th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.06em;
-color:var(--muted);font-weight:600;padding:10px 14px;border-bottom:1px solid var(--line)}
+table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th{text-align:left;font-size:13px;font-weight:500;color:var(--muted);
+padding:10px 14px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--sunk) 45%,var(--card))}
 td{padding:10px 14px;border-bottom:1px solid var(--line);white-space:nowrap}
 tr:last-child td{border-bottom:none}
-.pill{display:inline-block;padding:2px 9px;border-radius:20px;font-size:12px;font-weight:600}
-.pill.ok{background:color-mix(in srgb,var(--ok) 16%,transparent);color:var(--ok)}
-.pill.warn{background:color-mix(in srgb,var(--warn) 16%,transparent);color:var(--warn)}
-.pill.bad{background:color-mix(in srgb,var(--bad) 16%,transparent);color:var(--bad)}
+tbody tr:hover td,table tr:not(.hd):hover>td{background:color-mix(in srgb,var(--sunk) 35%,transparent)}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:1px 9px 1px 8px;border-radius:20px;
+font-size:12px;font-weight:500;line-height:20px}
+.pill::before{content:"";width:6px;height:6px;border-radius:50%;background:currentColor}
+.pill.ok{background:color-mix(in srgb,var(--ok) 13%,transparent);color:var(--ok)}
+.pill.warn{background:color-mix(in srgb,var(--warn) 15%,transparent);color:var(--warn)}
+.pill.bad{background:color-mix(in srgb,var(--bad) 13%,transparent);color:var(--bad)}
 .ver{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:13px}
 
 /* Below 760px a six-column table can only be read by dragging it sideways, so
@@ -1386,22 +1386,17 @@ table.resp tr:last-child{border-bottom:0}
 table.resp td{padding:2px 0;border:0;white-space:normal;overflow-wrap:anywhere;
 display:flex;gap:14px;align-items:baseline;justify-content:space-between}
 table.resp td[data-label]::before{content:attr(data-label);color:var(--muted);
-font-size:11px;font-weight:600;text-transform:uppercase;letter-spacing:.06em;
-flex:0 0 auto}
+font-size:13px;font-weight:500;flex:0 0 auto}
 table.resp td:empty{display:none}
 table.resp td:first-child,table.resp td[colspan]{display:block;font-size:15px}
 table.resp td:first-child{margin-bottom:5px}
 table.resp td .bar{flex:1;min-width:70px;margin-top:0}
-/* Header-less tables (credentials) have nothing to label - just let them wrap. */
 table.wrapcells td{white-space:normal;overflow-wrap:anywhere}}
 
 /* Touch input: 16px keeps iOS Safari from zooming the page on focus, and
    finger-sized hit areas replace the 24px-tall mouse buttons.
-   The :not() pairs are load-bearing, not decoration. A bare `input` selector
-   scores (0,0,1) and loses to every class rule in this file and the page CSS
-   that follows it (.fi is 14px, .tools input is 13px), so the anti-zoom rule
-   silently did nothing on most pages. Two :not() clauses lift each selector to
-   (0,2,1), which outranks any single-class rule. Keep them. */
+   The :not() pairs are load-bearing, not decoration: they lift each selector
+   to (0,2,1), which outranks any single-class rule in the page CSS. Keep them. */
 @media (pointer:coarse){
 input:not([type=checkbox]):not([type=radio]),
 select:not([multiple]):not([size]),
@@ -1409,98 +1404,147 @@ textarea:not([readonly]):not([disabled]){font-size:16px}
 button:not(.carobtn),.nav a,.fb{min-height:40px}}
 /* ===== END SHARED CORE ===== */
 
-/* to-do: real table cells so row rhythm matches the other tables */
-#downloads,#filebrowser{display:block;margin-top:20px}
-/* The browsed path lives in the file browser's header row, which the stacked
-   mobile layout hides - this row carries it instead, and only there. */
-tr.fbhead{display:none}
-@media (max-width:760px){table.resp tr.fbhead{display:block}}
-.midright .tablewrap{width:100%}
-table.todo{width:100%;table-layout:fixed}
-table.todo td{vertical-align:top;white-space:nowrap}
-.todo .tcheck{width:32px;padding-right:0}
-.todo .tcheck input{width:16px;height:16px;margin:3px 0 0;cursor:pointer;accent-color:var(--accent)}
-.todo .ttext{white-space:normal;line-height:1.45;width:auto;overflow-wrap:anywhere}
-.todo .ttext label{cursor:pointer;display:block}
-.todo .ttext label.tdone{text-decoration:line-through;color:var(--muted)}
-.todo .tdate{display:block;margin-top:3px;font-size:12px;color:var(--muted)}
-.todo .tdel{width:34px;text-align:right;padding-left:0}
-.todo .tdel a{color:var(--muted);font-size:18px;line-height:1;text-decoration:none;
-display:inline-block;min-width:26px;text-align:center}
-.todo .tdel a:hover{color:var(--bad);text-decoration:none}
-.todo .tadd form{display:flex;gap:8px}
-.todo .tadd input{flex:1;min-width:0;padding:7px 10px;border:1px solid var(--line);
-border-radius:7px;background:var(--bg);color:var(--fg);font-size:14px}
-.todo .tadd input:focus{outline:2px solid var(--accent);outline-offset:1px}
-.todo .tadd button{padding:7px 14px;border:0;border-radius:7px;background:var(--accent);
-color:#fff;font-weight:600;cursor:pointer;font-size:14px}
-@media (pointer:coarse){
-.todo .tcheck{width:40px}
-.todo .tcheck input{width:20px;height:20px}
-.todo .tdel a{min-width:36px;min-height:36px;line-height:36px}}
-/* 7/3, not 3/2. The services table needs ~740px once its link columns wrap,
-   and a 3fr share of a 1280px laptop is only ~730 - it overflowed by a hair and
-   grew an inner scrollbar. A to-do list does not need 40% of the page; at 7/3
-   the tables fit from the 1150px breakpoint upwards. */
-.mid{display:grid;grid-template-columns:minmax(0,7fr) minmax(0,3fr);
-gap:var(--gap);align-items:stretch;margin-top:20px}
-/* Both columns take the height of the taller one, and the three tables are
-   distributed down that height instead of bunching at the top. */
-.midleft{display:flex;flex-direction:column;gap:var(--gap);justify-content:space-between;min-width:0}
-.midright{min-width:0}
-/* clears the sticky nav bar rather than sliding under it */
-.midright #todo{position:sticky;top:66px}
-/* 1300, not 1150. The services table's max-content is ~830px; at 7/10 of the
-   band that needs a ~1300px viewport. Below it the page goes single column and
-   the table gets the full width, so the rows never have to wrap either way. */
-@media (max-width:1300px){.mid{grid-template-columns:1fr}
-.midright #todo{position:static}}
-/* Fill the column: every cell shrinks to its content except the first,
-   which absorbs the remaining width so the table spans the pane. Confined to
-   wide screens - below 760px table.resp stacks these same tables, and these
-   width rules would otherwise out-order it at equal specificity. */
-@media (min-width:761px){
-table.fill{width:100%;table-layout:auto}
-table.fill th,table.fill td{width:1%;white-space:nowrap}
-table.fill th:first-child,table.fill td:first-child{width:auto;white-space:normal}
-/* Services also lets the public-hostname column breathe. */
-table.fill2 th:last-child,table.fill2 td:last-child{width:auto}
-/* Deliberately NOT wrapping the link columns. Every cell here carries
-   width:1% (the shrink-to-minimum trick), and overflow-wrap:anywhere - unlike
-   break-word - also drops an element's min-content width to about one
-   character. Together those let the browser squeeze the URL and hostname
-   columns to almost nothing and wrap them over several lines, but only in the
-   rows whose text is long, which is what made the row heights ragged. The
-   table is given enough room by the breakpoint below instead. */
-/* The client-rendered panels DO want this: torrent names and file paths are
-   long unbroken strings that cannot break at all otherwise, and there the
-   first column is the flexible one, so a two-line name is expected. */
-#downloads table td:first-child,#filebrowser table td:first-child{
-white-space:normal;overflow-wrap:anywhere}}
-.sec2{margin:22px 0 10px;font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+/* ===== Overview ===== */
+.ovh{display:flex;align-items:flex-end;justify-content:space-between;gap:16px;flex-wrap:wrap;margin:4px 0 20px}
+.ovh .sub{margin:0}
+.fresh{font-size:13px;color:var(--muted)}
+.fresh.stale{color:var(--warn)}
+.blk{margin:0 0 26px;min-width:0}
+.bh{display:flex;align-items:center;gap:12px;margin:0 0 10px;min-height:32px}
+.bh h2{font-size:16px;font-weight:600;margin:0}
+.bh .more{margin-left:auto;font-size:14px}
+span.more{color:var(--muted)}
+.pan{background:var(--card);border:1px solid var(--line);border-radius:var(--r)}
+.empty{padding:16px;color:var(--muted);font-size:14px}
+.sic{display:inline-block;width:18px;height:18px}
+
+/* Needs attention */
+.att{background:var(--card);border:1px solid var(--line);border-left:3px solid var(--warn);
+border-radius:var(--r);margin:0 0 20px;padding:12px 16px 6px}
+.att h2{font-size:15px;font-weight:600;margin:0 0 4px}
+.att ul{list-style:none;margin:0;padding:0}
+.att li{display:flex;align-items:baseline;gap:10px;padding:7px 0;font-size:14px;
+border-top:1px solid var(--line)}
+.att li:first-child{border-top:0}
+.att li i{width:8px;height:8px;border-radius:50%;flex:0 0 auto;background:var(--warn);transform:translateY(-1px)}
+.att li.bad i{background:var(--bad)} .att li.info i{background:var(--accent)}
+.att li span{flex:1;min-width:0}
+.att li b{font-weight:500}
+.att li em{font-style:normal;color:var(--muted)}
+.att li a{font-size:13px;white-space:nowrap}
+.grid.xfers:empty{display:none}
+
+/* Host strip */
+.hoststrip{display:grid;grid-template-columns:minmax(170px,210px) 1fr;gap:24px;align-items:center;
+background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:16px 20px;margin:0 0 26px}
+.hid{display:flex;gap:12px;align-items:flex-start}
+.hid .sic svg,.hid svg{width:26px;height:26px;margin:0}
+.hid b{font-size:18px;font-weight:600;display:block;line-height:1.2}
+.hid small{color:var(--muted);font-size:13px;line-height:1.45;display:block;margin-top:3px}
+.mts{display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:18px}
+.mt .l{font-size:13px;color:var(--muted);display:flex;align-items:center}
+.mt .l svg{width:14px;height:14px;margin-right:6px}
+.mt .v{font-size:22px;font-weight:600;letter-spacing:-.01em;font-variant-numeric:tabular-nums;line-height:1.3}
+.mt .v small{font-size:12px;font-weight:400;color:var(--muted);margin-left:5px;letter-spacing:0}
+.mt .gn{font-size:12px;color:var(--muted);margin-top:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+@media (max-width:900px){.hoststrip{grid-template-columns:1fr;gap:14px}}
+
+/* Services */
+.seg{display:inline-flex;padding:3px;border-radius:9px;background:var(--sunk);gap:2px;margin-left:auto}
+.seg button{all:unset;cursor:pointer;padding:4px 11px;border-radius:7px;font-size:13px;font-weight:500;color:var(--muted)}
+.seg button[aria-pressed=true]{background:var(--card);color:var(--fg);box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.seg button:disabled{opacity:.45;cursor:default}
+.seg button:focus-visible{outline:2px solid var(--accent)}
+.svcs{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(270px,100%),1fr));gap:10px}
+.svc{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:12px 14px 10px;
+display:flex;flex-direction:column;gap:8px;min-width:0}
+.svc[hidden]{display:none}
+.svc.down{border-color:color-mix(in srgb,var(--bad) 45%,var(--line));
+background:color-mix(in srgb,var(--bad) 4%,var(--card))}
+.svc .st{display:flex;align-items:center;gap:11px;min-width:0}
+.svc .st .sic,.svc .st .ic16,.svc .st .icw{width:30px;height:30px;flex:0 0 auto;margin:0}
+.svc .st .ic16,.svc .st .icw img{width:30px;height:30px}
+.svc .nm{flex:1;min-width:0;line-height:1.3}
+.svc .nm b{display:block;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.svc .nm small{display:block;font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.svc .ub{font-size:12px;padding:3px 8px;border-radius:6px;align-self:flex-start;
+background:color-mix(in srgb,var(--accent) 10%,transparent);color:var(--fg)}
+.svc .sf{display:flex;align-items:center;gap:10px;font-size:13px;margin-top:auto;
+border-top:1px solid var(--line);padding-top:8px;flex-wrap:wrap}
+.svc .where{color:var(--muted);margin-right:auto}
+.svc .sf a{font-weight:500}
+.svc .sf a.lan{color:var(--muted)}
+.ctl{position:relative}
+.gr .ctl:empty{display:block}
+.svc .ctl:empty{display:none}
+
+/* Storage + guests */
+.two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px}
+@media (max-width:1100px){.two{grid-template-columns:1fr}}
+.vol{display:grid;grid-template-columns:auto minmax(90px,140px) 1fr auto;gap:12px;align-items:center;
+padding:11px 14px;border-bottom:1px solid var(--line)}
+.vol .ic16{margin:0}
+.vn b{display:block;font-weight:600;font-size:14px}
+.vn small,.vb small{font-size:12px;color:var(--muted)}
+.vb .bar{margin:0 0 3px}
+.vp{font-weight:600;font-variant-numeric:tabular-nums;font-size:14px}
+.smart{display:flex;gap:10px;align-items:baseline;padding:10px 14px;font-size:13px;border-bottom:1px solid var(--line)}
+.smart:last-child{border-bottom:0}
+.smart i{width:8px;height:8px;border-radius:50%;flex:0 0 auto;background:var(--ok)}
+.smart.bad i{background:var(--bad)}
+.smart.bad{background:color-mix(in srgb,var(--bad) 5%,transparent)}
+.smart b{font-weight:500}
+.gr{display:grid;grid-template-columns:10px 36px minmax(80px,1fr) auto 56px 30px;gap:12px;align-items:center;
+padding:9px 14px;border-bottom:1px solid var(--line);font-size:14px}
+.gr:last-child{border-bottom:0}
+.gr .led{width:10px;height:10px;border-radius:2px;background:var(--muted)}
+.gr .led.running{background:var(--ok)}
+.gr .led.stopped{background:transparent;outline:1px solid var(--muted);outline-offset:-1px}
+.gid{color:var(--muted);font-variant-numeric:tabular-nums}
+.gname{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.gm,.gu{color:var(--muted);font-size:13px;font-variant-numeric:tabular-nums;white-space:nowrap}
+@media (max-width:620px){.gr{grid-template-columns:10px 32px 1fr auto 30px}.gu{display:none}
+.vol{grid-template-columns:auto 1fr auto}.vp{grid-row:1;grid-column:3}.vb{grid-column:1/-1}}
+
+/* Live panels */
+.live .pan{min-height:120px}
+.dl{display:grid;grid-template-columns:minmax(0,1fr) 120px 92px;gap:12px;align-items:center;
+padding:9px 14px;border-bottom:1px solid var(--line);font-size:14px}
+.dl:last-child{border-bottom:0}
+.dl .n{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dl .n small{display:block;font-size:12px;color:var(--muted)}
+.dl .bar{margin:0}
+.dl .r{text-align:right;font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+.tadd{display:flex;gap:8px;padding:12px 14px;border-bottom:1px solid var(--line)}
+.tadd input{flex:1;min-width:0;padding:8px 11px;border:1px solid var(--line);border-radius:7px;
+background:var(--bg);color:var(--fg);font-size:14px}
+.tadd button{padding:8px 14px;border:0;border-radius:7px;background:var(--accent);color:#fff;font-weight:600;cursor:pointer;font-size:14px}
+.ti{display:flex;align-items:flex-start;gap:10px;padding:9px 14px;border-bottom:1px solid var(--line);font-size:14px}
+.ti:last-child{border-bottom:0}
+.ti input{width:16px;height:16px;margin:3px 0 0;accent-color:var(--accent);flex:0 0 auto}
+.ti label{flex:1;min-width:0;overflow-wrap:anywhere;cursor:pointer}
+.ti label small{display:block;font-size:12px;color:var(--muted)}
+.ti.done label{color:var(--muted);text-decoration:line-through}
+.ti button{all:unset;cursor:pointer;color:var(--muted);font-size:18px;line-height:1;padding:0 4px;border-radius:5px}
+.ti button:hover{color:var(--bad)}
+.tmore{all:unset;cursor:pointer;display:block;padding:9px 14px;font-size:13px;color:var(--accent)}
+
+/* Recently added */
 .carousel{position:relative}
-.ptrack{display:flex;gap:14px;overflow-x:auto;scroll-behavior:smooth;
-scroll-snap-type:x proximity;padding:4px 2px 12px;scrollbar-width:thin;
-scrollbar-color:var(--line) transparent}
-.ptrack::-webkit-scrollbar{height:8px}
-.ptrack::-webkit-scrollbar-track{background:transparent}
-.ptrack::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px}
-/* Fluid poster width: ~3 per screen on a phone, 150px once there is room. */
-.poster{flex:0 0 clamp(112px,30vw,150px);scroll-snap-align:start;
-display:block;background:var(--card);border:1px solid var(--line);border-radius:var(--r);
-overflow:hidden;text-decoration:none;color:var(--fg);transition:transform .12s,border-color .12s}
+.ptrack{display:flex;gap:14px;overflow-x:auto;scroll-behavior:smooth;scroll-snap-type:x proximity;
+padding:4px 2px 12px;scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.poster{flex:0 0 clamp(112px,30vw,148px);scroll-snap-align:start;display:block;color:var(--fg);text-decoration:none}
+.poster:hover{text-decoration:none}
+.poster img{display:block;width:100%;aspect-ratio:2/3;object-fit:cover;background:var(--sunk);
+border-radius:8px;border:1px solid var(--line)}
+.poster:hover img{border-color:var(--accent)}
+.poster .pt{display:block;padding-top:7px;font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.poster .pm{display:block;font-size:12px;color:var(--muted)}
 .carobtn{position:absolute;top:34%;z-index:2;width:36px;height:36px;border-radius:50%;
-border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;
-font-size:20px;line-height:1;display:grid;place-items:center;opacity:.92}
-.carobtn:hover{border-color:var(--accent);color:var(--accent)}
+border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;font-size:20px;line-height:1;
+display:grid;place-items:center}
 .carobtn.prev{left:-8px}.carobtn.next{right:-8px}
 @media (hover:none){.carobtn{display:none}}
-.poster:hover{transform:translateY(-3px);border-color:var(--accent);text-decoration:none}
-.poster img{display:block;width:100%;aspect-ratio:2/3;object-fit:cover;background:var(--line)}
-.poster .pt{display:block;padding:8px 10px 0;font-size:13px;font-weight:600;
-overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.poster .pm{display:block;padding:0 10px 10px;font-size:12px;color:var(--muted)}
-footer{color:var(--muted);font-size:12px;margin-top:18px;text-align:center}
 """
 
 
@@ -1509,159 +1553,261 @@ def bar(pct):
     return f'<div class="bar"><i class="{cls}" style="width:{min(pct,100)}%"></i></div>'
 
 
-def render(h, cts, svcs, disks, latest):
-    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    p = []
-    p.append("<!doctype html>")
-    p.append("<!-- generated by media-dashboard.py -->")
-    p.append('<meta charset="utf-8">')
-    p.append(f"<title>{html.escape(run('hostname') or 'pve')} stack</title>")
-    p.append('<meta name="viewport" content="width=device-width,initial-scale=1">')
-    # Tells the browser both themes are supported, so form controls and the
-    # mobile address bar follow the page instead of staying light.
-    p.append('<meta name="color-scheme" content="light dark">')
-    p.append('<meta name="theme-color" content="#f6f7f9" '
-             'media="(prefers-color-scheme:light)">')
-    p.append('<meta name="theme-color" content="#0d1117" '
-             'media="(prefers-color-scheme:dark)">')
-    p.append('<meta http-equiv="refresh" content="120">')
-    p.append(f"<style>{CSS}</style>")
-    p.append('<div class="wrap">')
-    p.append("<h1>Media stack</h1>")
-    br = site.load().get("bridges", {})
-    wan = (br.get("uplink") or {}).get("cidr") or "no address"
-    lan = (br.get("internal") or {}).get("cidr") or "-"
-    p.append(f'<div class="sub">{html.escape(run("hostname") or "pve")} '
-             f'&middot; uplink {html.escape(wan)} '
-             f'&middot; internal {html.escape(lan)} &middot; refreshed {now}</div>')
+def _issue_text(i):
+    return i if isinstance(i, str) else (i.get("text") or i.get("msg") or str(i))
 
+
+def _short_up(text):
+    """'1 week, 1 day, 23 hours, 15 minutes' -> '8d 23h'."""
+    n = {"week": 0, "day": 0, "hour": 0, "minute": 0}
+    for num, unit in re.findall(r"(\d+)\s+(week|day|hour|min)", text or ""):
+        n["minute" if unit == "min" else unit] += int(num)
+    d = n["week"] * 7 + n["day"]
+    if d:
+        return f"{d}d {n['hour']}h"
+    if n["hour"]:
+        return f"{n['hour']}h {n['minute']}m"
+    return f"{n['minute']}m" if n["minute"] else (text or "")
+
+
+def render(h, cts, svcs, disks, latest, topo=None):
+    """The Overview page. Static HTML the web service serves and decorates.
+
+    Hooks the web service relies on (keep them if you change the markup):
+      <div class="wrap">            the sprite and sidebar are grafted in after it
+      <div class="grid xfers">      transfer cards are injected into it
+      <span class="sic" data-k=".." data-n=".."></span>   replaced by an icon
+      [data-ctl="svc:<name>"|"ct:<id>"] with a .ctl child  admin buttons go there
+      #ovs                          swapped in place on the soft refresh
+      #downloads, #todo             filled live by the web service
+    """
+    esc = html.escape
+    topo = topo or {}
+    stamp = int(time.time())
+    updates = {u.get("id"): u for u in topo.get("updates") or []}
+    issues = [_issue_text(i) for i in topo.get("issues") or []]
+    host = run("hostname") or "pve"
+
+    def sic(kind, name):
+        return f'<span class="sic" data-k="{kind}" data-n="{esc(name)}"></span>'
+
+    def meter(label, value, sub, pct):
+        lv = "bad" if pct >= 90 else "warn" if pct >= 75 else ""
+        return (f'<div class="mt"><div class="l">{label}</div>'
+                f'<div class="v">{value}<small>{sub}</small></div>'
+                f'<div class="bar"><i class="{lv}" style="width:{min(100, pct)}%"></i></div></div>')
+
+    p = ["<!doctype html>", "<!-- generated by media-dashboard.py -->",
+         '<meta charset="utf-8">',
+         f"<title>Overview - {esc(host)}</title>",
+         '<meta name="viewport" content="width=device-width,initial-scale=1">',
+         '<meta name="color-scheme" content="light dark">',
+         '<meta name="theme-color" content="#eef1f4" media="(prefers-color-scheme:light)">',
+         '<meta name="theme-color" content="#151b22" media="(prefers-color-scheme:dark)">',
+         f"<style>{CSS}</style>", '<div class="wrap">']
+
+    # ---- summary
+    real = [s for s in svcs if not s.get("discovered")]
+    down = [s for s in real if s["code"] in ("000", "", "502", "503", "504")]
+    stopped = [c for c in cts if c["status"] != "running"]
+    bits = []
+    bits.append(f"{len(real) - len(down)} of {len(real)} services answering"
+                if down else f"All {len(real)} services answering")
+    bits.append(f"{len(stopped)} guest{'s' if len(stopped) != 1 else ''} stopped"
+                if stopped else f"all {len(cts)} guests running")
+    svc_updates = [u for k, u in updates.items() if str(k).startswith("svc:")]
+    if svc_updates:
+        bits.append(f"{len(svc_updates)} app update{'s' if len(svc_updates) != 1 else ''} available")
+    p.append('<div id="ovs">')
+    p.append(f'<header class="ovh"><div><h1>Overview</h1>'
+             f'<p class="sub">{esc(", ".join(bits)).capitalize()}.</p></div>'
+             f'<span class="fresh" data-ts="{stamp}" title="Collected '
+             f'{datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")}">'
+             f'Updated just now</span></header>')
+
+    # ---- needs attention: one panel instead of a stack of banners
+    att = []
     if h["reboot_required"]:
-        p.append('<div class="banner"><b>Reboot required</b> &mdash; a package update needs a host restart.</div>')
+        att.append(("warn", "Reboot required", "A package update needs the host restarted.",
+                    '<a href="/proxmox">Proxmox</a>'))
     if h["pending_updates"]:
-        p.append(f'<div class="banner">{h["pending_updates"]} package update(s) pending on the host.</div>')
+        n = h["pending_updates"]
+        att.append(("info", f"{n} host package update{'s' if n != 1 else ''}",
+                    "Pending on the Proxmox host.", '<a href="/appstore">App store</a>'))
+    for t in issues:
+        lv = "bad" if any(w in t for w in ("not responding", "FAILED", "DEGRADED",
+                                            "not mounted", "is stopped")) else "warn"
+        att.append((lv, t, "", ""))
+    if att:
+        p.append('<section class="att" aria-label="Needs attention"><h2>Needs attention</h2><ul>')
+        for lv, title, detail, link in att:
+            p.append(f'<li class="{lv}"><i></i><span><b>{esc(title)}</b>'
+                     + (f' <em>{esc(detail)}</em>' if detail else "")
+                     + f'</span>{link}</li>')
+        p.append("</ul></section>")
 
-    # host + gpu cards
-    p.append('<div class="grid">')
-    p.append('<div class="card"><h2>Host</h2>')
-    for k, v in (("Proxmox", h["pve"]), ("Kernel", h["kernel"]),
-                 ("Uptime", h["uptime"]), ("Load", h["load"])):
-        p.append(f'<div class="kv"><span>{k}</span><span>{html.escape(str(v))}</span></div>')
-    p.append("</div>")
+    # Transfer cards are injected here by the web service.
+    p.append('<div class="grid xfers"></div>')
 
-    p.append('<div class="card"><h2>Resources</h2>')
-    p.append(f'<div class="kv"><span>Memory</span><span>{h["mem"]}</span></div>{bar(h["mem_pct"])}')
-    p.append(f'<div class="kv"><span>Root disk</span><span>{h["disk"]}</span></div>{bar(h["disk_pct"])}')
-    p.append(f'<div class="kv"><span>LVM thin</span><span>{h["thin_pct"]}%</span></div>{bar(h["thin_pct"])}')
-    p.append("</div>")
-
+    # ---- host strip
+    cores = os.cpu_count() or 1
+    try:
+        load1 = float(h["load"].split()[0])
+    except (ValueError, IndexError):
+        load1 = 0.0
+    lp = round(100 * load1 / cores)
+    p.append('<section class="hoststrip">')
+    p.append(f'<div class="hid">{sic("sym", "proxmox")}<div><b>{esc(host)}</b>'
+             f'<small>Proxmox {esc(h["pve"])}<br>kernel {esc(h["kernel"])}<br>'
+             f'up {esc(_short_up(h["uptime"]))}</small></div></div>')
+    p.append('<div class="mts">')
+    p.append(meter("Load", f"{load1:.2f}", f"on {cores} threads", lp))
+    try:
+        used, tot = [x.strip() for x in h["mem"].replace("GiB", "").split("/")]
+        p.append(meter("Memory", used, f"of {tot} GiB", h["mem_pct"]))
+    except ValueError:
+        p.append(meter("Memory", esc(h["mem"]), "", h["mem_pct"]))
+    p.append(meter("Root disk", f'{h["disk_pct"]}%', esc(h["disk"].split("(")[0].strip()),
+                   h["disk_pct"]))
+    if h["thin_pct"]:
+        p.append(meter("LVM thin", f'{h["thin_pct"]}%', "guest disks", h["thin_pct"]))
     for i, g in enumerate(h["gpus"]):
-        p.append(f'<div class="card"><h2>GPU {i}</h2>')
-        p.append(f'<div class="kv"><span>Model</span><span>{html.escape(g["name"])}</span></div>')
-        p.append(f'<div class="kv"><span>Driver</span><span class="ver">{g["driver"]}</span></div>')
-        p.append(f'<div class="kv"><span>Temp</span><span>{g["temp"]} &deg;C</span></div>')
-        p.append(f'<div class="kv"><span>VRAM</span><span>{g["mem_used"]} / {g["mem_total"]} MiB</span></div>')
-        p.append("</div>")
-    p.append("</div>")
+        try:
+            vp = round(100 * int(g["mem_used"]) / max(1, int(g["mem_total"])))
+        except ValueError:
+            vp = 0
+        p.append(f'<div class="mt gpu" title="{esc(g["name"])}, driver {esc(g["driver"])}">'
+                 f'<div class="l">{sic("sym", "nvidia")}GPU {i}</div>'
+                 f'<div class="v">{esc(g["temp"])}&deg;<small>{esc(g["util"])}% busy</small></div>'
+                 f'<div class="bar"><i style="width:{vp}%"></i></div>'
+                 f'<div class="gn">{esc(g["mem_used"])} / {esc(g["mem_total"])} MiB VRAM</div></div>')
+    p.append("</div></section>")
 
-    # Two-column band: tables on the left, to-do sidebar on the right.
-    p.append('<div class="mid"><div class="midleft">')
+    # ---- services
+    nd = len(down)
+    nu = sum(1 for s in svcs if updates.get("svc:" + s["name"]))
+    p.append('<section class="blk" id="services"><div class="bh"><h2>Services</h2>'
+             '<div class="seg" role="group" aria-label="Show">'
+             f'<button data-f="all" aria-pressed="true">All {len(svcs)}</button>'
+             f'<button data-f="down" aria-pressed="false"{" disabled" if not nd else ""}>Down {nd}</button>'
+             f'<button data-f="upd" aria-pressed="false"{" disabled" if not nu else ""}>Updates {nu}</button>'
+             '</div></div><div class="svcs">')
+    order = sorted(svcs, key=lambda s: (s["code"] not in ("000", "", "502", "503", "504"),
+                                         s.get("discovered", False), s["name"].lower()))
+    for s in order:
+        is_down = s["code"] in ("000", "", "502", "503", "504")
+        state = "found" if s.get("discovered") else "down" if is_down else "up"
+        label = {"found": "Found", "down": "Down", "up": "Up"}[state]
+        u = updates.get("svc:" + s["name"])
+        host_ = s.get("host") or ""
+        links = []
+        if "." in host_:
+            links.append(f'<a href="https://{esc(host_)}" target="_blank" rel="noopener">Open</a>')
+        if s["url"] not in ("-", ""):
+            links.append(f'<a class="lan" href="{esc(s["url"])}" target="_blank" rel="noopener" '
+                         f'title="{esc(s["url"])}">LAN</a>')
+        cls = f"svc {state}" + (" upd" if u else "")
+        p.append(f'<article class="{cls}" data-ctl="svc:{esc(s["name"])}" '
+                 f'data-running="{0 if is_down else 1}" data-name="{esc(s["name"].lower())}">'
+                 f'<div class="st">{sic("svc", s["name"])}<div class="nm"><b>{esc(s["name"])}</b>'
+                 f'<small>{esc(s["version"] or "version unknown")}</small></div>'
+                 f'<span class="pill {"ok" if state == "up" else "bad" if state == "down" else "warn"}" '
+                 f'title="HTTP {esc(s["code"] or "none")}">{label}</span></div>')
+        if u:
+            href = u.get("url")
+            txt = esc(u.get("detail") or "update available")
+            p.append('<div class="ub">Update ' + (f'<a href="{esc(href)}" target="_blank" '
+                                                   f'rel="noopener">{txt}</a>' if href else txt)
+                     + "</div>")
+        p.append(f'<div class="sf"><span class="where">{esc(str(s["ct"]))}</span>'
+                 f'{"".join(links)}<div class="ctl"></div></div></article>')
+    p.append("</div></section>")
 
-    # media disks
+    # ---- storage + guests
+    p.append('<div class="two">')
     if disks:
-        p.append('<div class="tablewrap"><table class="fill resp">'
-                 '<tr class="hd"><th>Media disk</th><th>Device</th><th>Used</th><th>Free</th>'
-                 '<th>Full</th><th>SMART</th></tr>')
+        p.append('<section class="blk"><div class="bh"><h2>Storage</h2></div><div class="pan">')
+        # Datasets on one pool share one SMART verdict - say it once.
+        groups = {}
         for d in disks:
-            hcls = "ok" if d["health"].upper().startswith("PASSED") and not d["warn"] else "bad"
-            hlabel = d["health"] + (f' — {d["warn"]}' if d["warn"] else "")
-            pcls = "bad" if d["pct"] >= 90 else ("warn" if d["pct"] >= 75 else "")
-            p.append(f'<tr><td><b>{html.escape(d["mount"])}</b></td>'
-                     f'<td class="ver" data-label="Device">{d["dev"]}</td>'
-                     f'<td data-label="Used">{d["used"]} / {d["size"]}</td>'
-                     f'<td data-label="Free">{d["avail"]}</td>'
-                     f'<td data-label="Full" style="min-width:110px">{d["pct"]}%{bar(d["pct"])}</td>'
-                     f'<td data-label="SMART">'
-                     f'<span class="pill {hcls}">{html.escape(hlabel)}</span></td></tr>')
-        p.append("</table></div>")
-
-    # containers
-    p.append('<div class="tablewrap"><table class="fill resp"><tr class="hd">'
-             '<th>Container</th><th>Status</th><th>Uptime</th><th>Memory</th></tr>')
+            groups.setdefault((d["health"], d["warn"]), []).append(d)
+        for (health, warn), ds in groups.items():
+            for d in ds:
+                p.append(f'<div class="vol">{sic("sym", "disk")}<div class="vn"><b>{esc(d["mount"])}</b>'
+                         f'<small>{esc(d["dev"])}</small></div>'
+                         f'<div class="vb"><div class="bar"><i class="'
+                         f'{"bad" if d["pct"] >= 90 else "warn" if d["pct"] >= 75 else ""}" '
+                         f'style="width:{d["pct"]}%"></i></div>'
+                         f'<small>{esc(d["used"])} of {esc(d["size"])}, {esc(d["avail"])} free</small></div>'
+                         f'<span class="vp">{d["pct"]}%</span></div>')
+            ok = health.upper().startswith("PASSED") and not warn
+            who = ds[0]["dev"].split("/")[0] if len(ds) > 1 else ds[0]["mount"]
+            p.append(f'<div class="smart {"ok" if ok else "bad"}"><i></i><span>'
+                     f'<b>Disk health{" for " + esc(who) if len(groups) > 1 or len(ds) > 1 else ""}:</b> '
+                     f'{esc(health)}' + (f'. {esc(warn).replace("realloc", "reallocated sectors")}' if warn else "")
+                     + '</span></div>')
+        p.append("</div></section>")
+    p.append('<section class="blk"><div class="bh"><h2>Guests</h2>'
+             '<a class="more" href="/proxmox">Manage</a></div><div class="pan">')
     for c in cts:
-        cls = "ok" if c["status"] == "running" else "bad"
-        p.append(f'<tr><td>{c["id"]} {html.escape(c["name"])}</td>'
-                 f'<td data-label="Status"><span class="pill {cls}">{c["status"]}</span></td>'
-                 f'<td data-label="Uptime">{html.escape(c["uptime"])}</td>'
-                 f'<td data-label="Memory">{c["mem"]}</td></tr>')
-    p.append("</table></div>")
+        run_ = c["status"] == "running"
+        p.append(f'<div class="gr" data-ctl="ct:{c["id"]}" data-running="{1 if run_ else 0}">'
+                 f'<span class="led {esc(c["status"])}"></span>'
+                 f'<span class="gid">{c["id"]}</span><b class="gname">{esc(c["name"])}</b>'
+                 f'<span class="gm">{esc(c["mem"]) if run_ else esc(c["status"])}</span>'
+                 f'<span class="gu" title="up {esc(c["uptime"])}">{esc(_short_up(c["uptime"])) if run_ else ""}</span>'
+                 f'<div class="ctl"></div></div>')
+    p.append("</div></section></div>")
 
-    # services
-    p.append('<div class="tablewrap"><table class="fill fill2 resp">'
-             '<tr class="hd"><th>Service</th><th>Version</th><th>Status</th><th>Container</th>'
-             '<th>Local</th><th>Public</th></tr>')
-    for s in svcs:
-        up = s["code"] not in ("000", "", "502", "503", "504")
-        cls = "ok" if up else "bad"
-        label = s["code"] if up else "down"
-        ver = s["version"] or "&mdash;"
-        note = f' <span style="color:var(--muted);font-size:12px">{s["note"]}</span>' if s.get("note") else ""
-        link = (f'<a href="{s["url"]}" target="_blank" rel="noopener">{s["url"].replace("http://","")}</a>'
-                if s["url"] != "-" else "&mdash;")
-        # Public column: link real hostnames, leave markers like "internal only" as text.
-        host = s["host"]
-        if "." in host:
-            pub = (f'<a href="https://{html.escape(host)}" target="_blank" rel="noopener">'
-                   f'{html.escape(host)}</a>')
-        else:
-            pub = f'<span style="color:var(--muted)">{html.escape(host)}</span>'
-        p.append(f'<tr><td><b>{html.escape(s["name"])}</b>{note}</td>'
-                 f'<td class="ver" data-label="Version">{ver}</td>'
-                 f'<td data-label="Status"><span class="pill {cls}">{label}</span></td>'
-                 f'<td data-label="Container">{s["ct"]}</td>'
-                 f'<td data-label="Local">{link}</td>'
-                 f'<td class="ver" data-label="Public">{pub}</td></tr>')
-    p.append("</table></div>")
-
-    # close left column, open the to-do sidebar
-    p.append('</div><div class="midright"><div id="todo"></div></div></div>')
-
-    # recently added to Jellyfin
+    # ---- recently added
     if latest:
-        p.append('<div class="sec2">Recently added to Jellyfin</div>')
-        p.append('<div class="carousel">'
-                 '<button class="carobtn prev" aria-label="scroll left" '
-                 'onclick="ptScroll(-1)">&#8249;</button>'
-                 '<div class="ptrack" id="ptrack">')
+        jf = site.find("Jellyfin") or {}
+        jf_base = f"https://{jf['host']}" if jf.get("host") else jf.get("url") or ""
+        p.append('<section class="blk"><div class="bh"><h2>Recently added</h2>'
+                 '<a class="more" href="/catalog">Library</a></div>'
+                 '<div class="carousel"><button class="carobtn prev" aria-label="Scroll left" '
+                 'onclick="ptScroll(-1)">&#8249;</button><div class="ptrack" id="ptrack">')
         for it in latest:
-            # Poster is proxied through the dashboard so the Jellyfin API key
-            # never reaches the browser.
-            # Prefer the public hostname the tunnel actually publishes for
-            # Jellyfin; fall back to its LAN address when it has none.
-            jf = site.find("Jellyfin") or {}
-            jf_base = (f"https://{jf['host']}" if jf.get("host")
-                       else jf.get("url") or "")
-            play = (f'{jf_base}/web/#/details'
-                    f'?id={it["id"]}&serverId={it["server"]}')
-            meta = " &middot; ".join(x for x in (str(it["year"]), it["runtime"]) if x)
-            p.append(
-                f'<a class="poster" href="{play}" target="_blank" rel="noopener" '
-                f'title="Play {html.escape(it["name"])} in Jellyfin">'
-                f'<img loading="lazy" src="/api/poster?id={it["id"]}" alt="">'
-                f'<span class="pt">{html.escape(it["name"])}</span>'
-                f'<span class="pm">{meta}</span></a>')
-        p.append('</div><button class="carobtn next" aria-label="scroll right" '
-                 'onclick="ptScroll(1)">&#8250;</button></div>')
-        p.append('<script>function ptScroll(d){var t=document.getElementById("ptrack");'
-                 'if(t)t.scrollBy({left:d*t.clientWidth*0.8,behavior:"smooth"});}</script>')
+            play = f'{jf_base}/web/#/details?id={it["id"]}&serverId={it["server"]}'
+            meta = ", ".join(x for x in (str(it["year"]), it["runtime"]) if x)
+            p.append(f'<a class="poster" href="{esc(play)}" target="_blank" rel="noopener" '
+                     f'title="Open {esc(it["name"])} in Jellyfin">'
+                     f'<img loading="lazy" src="/api/poster?id={esc(it["id"])}" alt="">'
+                     f'<span class="pt">{esc(it["name"])}</span>'
+                     f'<span class="pm">{esc(meta)}</span></a>')
+        p.append('</div><button class="carobtn next" aria-label="Scroll right" '
+                 'onclick="ptScroll(1)">&#8250;</button></div></section>')
+    p.append("</div>")   # /#ovs
 
-    # live panels rendered client-side by the web server
-    p.append('<div id="downloads"></div>')
-    p.append('<div id="filebrowser"></div>')
-
-    p.append('<footer>Auto-refreshes every 2 minutes &middot; '
-             'regenerated by media-dashboard.timer every 2 minutes</footer>')
+    # ---- live panels, filled by the web service and left alone on refresh
+    p.append('<div class="two live"><section class="blk"><div class="bh"><h2>Downloads</h2></div>'
+             '<div id="downloads" class="pan"><div class="empty">Checking the download client&hellip;</div></div></section>'
+             '<section class="blk"><div class="bh"><h2>To do</h2><span class="more" id="todon"></span></div>'
+             '<div id="todo" class="pan"></div></section></div>')
+    p.append(OV_JS)
     p.append("</div>")
     return "\n".join(p)
+
+
+# Filters, the "updated" clock, and an in-place refresh that replaces only
+# #ovs - the to-do box and downloads keep their state, unlike a meta refresh.
+OV_JS = r"""<script>
+function ptScroll(d){var t=document.getElementById('ptrack');if(t)t.scrollBy({left:d*t.clientWidth*0.8,behavior:'smooth'});}
+(function(){
+function ago(){var e=document.querySelector('.fresh');if(!e)return;var s=Math.round(Date.now()/1000-(+e.dataset.ts));
+  e.textContent=s<90?'Updated just now':'Updated '+Math.round(s/60)+' min ago';e.classList.toggle('stale',s>600);}
+var F='all';
+function filt(){document.querySelectorAll('#services .seg button').forEach(function(b){b.setAttribute('aria-pressed',b.dataset.f===F)});
+  document.querySelectorAll('#services .svc').forEach(function(a){a.hidden=F==='down'?!a.classList.contains('down'):F==='upd'?!a.classList.contains('upd'):false});}
+document.addEventListener('click',function(e){var b=e.target.closest('#services .seg button');if(b&&!b.disabled){F=b.dataset.f;filt();}});
+async function refresh(){
+  if(document.visibilityState!=='visible'||document.querySelector('.smod.on'))return;
+  try{var r=await fetch(location.pathname,{cache:'no-store'});if(!r.ok)return;
+    var d=new DOMParser().parseFromString(await r.text(),'text/html');var n=d.getElementById('ovs'),o=document.getElementById('ovs');
+    if(n&&o){o.replaceWith(n);filt();ago();if(window.ovDecorate)window.ovDecorate();}}catch(e){}}
+ago();setInterval(ago,30000);setInterval(refresh,120000);
+})();
+</script>"""
 
 
 def main():
@@ -1675,14 +1821,9 @@ def main():
         print(f"site detection failed, using last known: {e}")
         site.load()
     h, cts, svcs, disks = host_info(), ct_info(), services(), media_disks()
-    page = render(h, cts, svcs, disks, recently_added())
-    tmp = OUT_FILE + ".tmp"
-    with open(tmp, "w") as f:
-        f.write(page)
-    shutil.move(tmp, OUT_FILE)
-    os.chmod(OUT_FILE, 0o644)
 
     # The topology snapshot is a bonus - never let it break the status page.
+    # It runs first now because the Overview shows its issues and updates.
     topo = None
     try:
         topo = topology(h, cts, svcs, disks)
@@ -1694,6 +1835,13 @@ def main():
         os.chmod(TOPO_FILE, 0o644)
     except Exception as e:
         print(f"topology collection failed: {e}")
+
+    page = render(h, cts, svcs, disks, recently_added(), topo)
+    tmp = OUT_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(page)
+    shutil.move(tmp, OUT_FILE)
+    os.chmod(OUT_FILE, 0o644)
 
     # What this host publishes to any dashboard federating it. Written here
     # rather than computed on request so serving it is a file read and the web
