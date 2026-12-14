@@ -1377,7 +1377,35 @@ def configured_login(name):
         u, p = v.get("username", ""), v.get("password", "")
         if isinstance(u, str) and isinstance(p, str) and u and p:
             return u.strip(), p
-    return "", ""
+    return _stored_login(name)
+
+
+CREDS_STORE = "/etc/media-dashboard/credentials.json"
+
+
+def _stored_login(name):
+    """The login saved on the Credentials page under this service's name.
+
+    The keys file above has no UI for logins, and the Credentials page is where
+    an admin naturally types "qBittorrent, user, password" - so an entry there
+    whose title is the service name (any case) counts as the login for it.
+    The most recently edited one wins when there are several.
+    """
+    d = _read(CREDS_STORE)
+    rows = d.get("entries") if isinstance(d, dict) else None
+    if not isinstance(rows, list):
+        return "", ""
+    best = None
+    for e in rows:
+        if not isinstance(e, dict):
+            continue
+        if str(e.get("title") or "").strip().lower() != name.lower():
+            continue
+        u, p = e.get("username"), e.get("password")
+        if isinstance(u, str) and isinstance(p, str) and u.strip() and p:
+            if best is None or (e.get("updated") or 0) > (best.get("updated") or 0):
+                best = e
+    return (best["username"].strip(), best["password"]) if best else ("", "")
 
 
 def arr_key(svc):

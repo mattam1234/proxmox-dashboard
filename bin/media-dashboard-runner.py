@@ -1399,24 +1399,39 @@ def q_smb_delete(p):
 # (read-only, even on a writable share) and `write list` (may write, even on a
 # read-only share). Anyone in none of them, hand-made logins included, keeps
 # whatever the share's own section says, so an empty file changes nothing.
+#
+# Shares can also be created from the dashboard. Those live in one more file,
+# shares.conf, which smb.conf pulls in with a single line at its very end:
+#
+#     include = /etc/samba/dashboard/shares.conf
+#
+# Without that line nothing here can add a share. With it, a new share may
+# only point at a folder inside one that smb.conf already shares by hand - so
+# the dashboard can carve up what the admin chose to export, never widen it.
+# Removing a share removes its section; the folder and its files are left.
 SMB_CONF = "/etc/samba/smb.conf"
 SMB_ACCESS_DIR = "/etc/samba/dashboard"
 SMB_ACCESS_STATE = os.path.join(SMB_ACCESS_DIR, "access.json")
+SMB_SHARES_CONF = os.path.join(SMB_ACCESS_DIR, "shares.conf")
 SMB_LEVELS = ("none", "read", "write")
+SMB_MAX_SHARES = 100
+_SMB_RESERVED = {"global", "homes", "printers", "print$", "ipc$", "admin$",
+                 "netlogon", "sysvol", "profiles"}
 _SMB_SHARE_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
 _SMB_TRUE = {"yes", "true", "1", "on"}
 _SMB_HEAD = ("# Written by media-dashboard (User sync > SMB share access).\n"
              "# Do not edit - it is regenerated on every change.\n")
 
 
-def _smb_shares():
-    """Shares in smb.conf that include their dashboard access file."""
+def _smb_conf_sections():
+    """Every section of the hand-written smb.conf, plus whether it pulls in
+    shares.conf at all."""
     try:
         with open(SMB_CONF) as f:
             lines = f.read().splitlines()
     except OSError:
-        return []
-    out, cur = [], None
+        return [], False
+    out, cur, creatable = [], None, False
     for raw in lines:
         line = raw.strip()
         if not line or line[0] in "#;":
@@ -1428,7 +1443,7 @@ def _smb_shares():
             continue
         if cur is None or "=" not in line:
             continue
-        key, val = (s.strip() for s in line.split("=", 1))
+        key, val = (x.strip() for x in line.split("=", 1))
         key = " ".join(key.lower().split())
         if key == "path":
             cur["path"] = val
@@ -1437,24 +1452,63 @@ def _smb_shares():
         elif key in ("writable", "writeable", "write ok"):
             cur["ro"] = val.lower() not in _SMB_TRUE
         elif key == "include":
+            if val == SMB_SHARES_CONF:
+                creatable = True
             want = os.path.join(SMB_ACCESS_DIR, cur["name"] + ".conf")
             cur["managed"] = cur["managed"] or val == want
-    return [{"name": s["name"], "path": s["path"],
-             "default": "read" if s["ro"] else "write"}
-            for s in out if s["managed"] and _SMB_SHARE_RE.match(s["name"])]
+    return out, creatable
+
+
+def _smb_roots(sections=None):
+    """Folders smb.conf shares by hand - the only places a new share may be."""
+    if sections is None:
+        sections = _smb_conf_sections()[0]
+    roots = []
+    for sec in sections:
+        if sec["name"].lower() in _SMB_RESERVED or not sec["path"].startswith("/"):
+            continue
+        real = os.path.realpath(sec["path"])
+        if real != "/" and os.path.isdir(real) and real not in roots:
+            roots.append(real)
+    # A root inside another root adds nothing, so only the outermost are kept.
+    return [r for r in roots
+            if not any(r != o and r.startswith(o.rstrip("/") + "/") for o in roots)]
+
+
+def _smb_shares(st=None):
+    """Shares whose access is managed here: hand-written ones that include
+    their access file, then the ones created from the dashboard."""
+    st = st or _smb_access_load()
+    sections, _ = _smb_conf_sections()
+    out = [{"name": x["name"], "path": x["path"],
+            "default": "read" if x["ro"] else "write", "created": False}
+           for x in sections if x["managed"] and _SMB_SHARE_RE.match(x["name"])]
+    taken = {x["name"].lower() for x in sections}
+    for name in sorted(st["shares"]):
+        sh = st["shares"][name]
+        if (name.lower() in taken or not _SMB_SHARE_RE.match(name)
+                or sh.get("default") not in SMB_LEVELS):
+            continue
+        out.append({"name": name, "path": sh.get("path") or "",
+                    "default": sh["default"], "created": True})
+    return out
 
 
 def _smb_access_load():
     try:
         with open(SMB_ACCESS_STATE) as f:
             st = json.load(f)
-        users = st.get("users") if isinstance(st, dict) else None
-        if isinstance(users, dict):
+        if isinstance(st, dict):
+            users, shares = st.get("users"), st.get("shares")
             return {"users": {str(n): dict(a) for n, a in users.items()
-                              if isinstance(a, dict)}}
+                              if isinstance(a, dict)}
+                    if isinstance(users, dict) else {},
+                    "shares": {str(n): dict(a) for n, a in shares.items()
+                               if isinstance(a, dict)}
+                    if isinstance(shares, dict) else {}}
     except (OSError, ValueError):
         pass
-    return {"users": {}}
+    return {"users": {}, "shares": {}}
 
 
 def _smb_access_save(st):
@@ -1465,52 +1519,135 @@ def _smb_access_save(st):
     os.replace(tmp, SMB_ACCESS_STATE)
 
 
-def _smb_access_apply(st=None):
+def _smb_write_if_changed(path, body):
+    try:
+        with open(path) as f:
+            if f.read() == body:
+                return False
+    except OSError:
+        pass
+    with open(path + ".tmp", "w") as f:
+        f.write(body)
+    os.replace(path + ".tmp", path)
+    return True
+
+
+def _smb_access_apply(st=None, closing=()):
     """Make the included files match the stored choices; reload Samba and
     drop open connections to any share whose rules actually changed, so a
-    revoked user is not left holding the access they connected with."""
+    revoked user is not left holding the access they connected with.
+    `closing` names shares that were just removed and must be dropped too."""
     st = st or _smb_access_load()
-    shares = _smb_shares()
-    if not shares:
-        return
+    shares = _smb_shares(st)
     os.makedirs(SMB_ACCESS_DIR, mode=0o755, exist_ok=True)
-    changed = []
-    for s in shares:
+    changed = list(closing)
+    sections = _SMB_HEAD
+    for sh in shares:
         lists = {lvl: [] for lvl in SMB_LEVELS}
         for name in sorted(st["users"]):
-            lvl = st["users"][name].get(s["name"])
+            lvl = st["users"][name].get(sh["name"])
             if lvl in lists and _SMB_NAME_RE.match(name) and _smb_managed(name):
                 lists[lvl].append(name)
         body = _SMB_HEAD
-        for key, lvl in (("invalid users", "none"), ("read list", "read"),
-                         ("write list", "write")):
-            if lists[lvl]:
-                body += f"{key} = {' '.join(lists[lvl])}\n"
-        path = os.path.join(SMB_ACCESS_DIR, s["name"] + ".conf")
-        try:
-            with open(path) as f:
-                same = f.read() == body
-        except OSError:
-            same = False
-        if same:
-            continue
-        with open(path + ".tmp", "w") as f:
-            f.write(body)
-        os.replace(path + ".tmp", path)
-        changed.append(s["name"])
+        if sh["created"] and sh["default"] == "none":
+            # Nobody gets in unless named, so the share lists exactly who may
+            # connect - and is switched off outright while that is no one.
+            allowed = sorted(lists["read"] + lists["write"])
+            body += (f"valid users = {' '.join(allowed)}\n" if allowed
+                     else "available = no\n")
+        elif lists["none"]:
+            body += f"invalid users = {' '.join(lists['none'])}\n"
+        if lists["read"]:
+            body += f"read list = {' '.join(lists['read'])}\n"
+        if lists["write"]:
+            body += f"write list = {' '.join(lists['write'])}\n"
+        inc = os.path.join(SMB_ACCESS_DIR, sh["name"] + ".conf")
+        if _smb_write_if_changed(inc, body):
+            changed.append(sh["name"])
+        if sh["created"]:
+            sections += (f"\n[{sh['name']}]\n"
+                         f"   comment = Created from the dashboard\n"
+                         f"   path = {sh['path']}\n"
+                         f"   read only = {'no' if sh['default'] == 'write' else 'yes'}\n"
+                         + ("" if sh["default"] == "none"
+                            else f"   valid users = @{SMB_GROUP}\n")
+                         + f"   include = {inc}\n")
+    if _smb_write_if_changed(SMB_SHARES_CONF, sections) and not changed:
+        changed.append(None)                # reload, nothing to close
     if changed and shutil.which("smbcontrol"):
         subprocess.run(["smbcontrol", "all", "reload-config"],
                        capture_output=True, timeout=30)
         for share in changed:
-            subprocess.run(["smbcontrol", "smbd", "close-share", share],
-                           capture_output=True, timeout=30)
+            if share:
+                subprocess.run(["smbcontrol", "smbd", "close-share", share],
+                               capture_output=True, timeout=30)
+
+
+def _smb_force_owner():
+    """uid/gid Samba writes as (`force user`/`force group`), or None."""
+    def param(name):
+        try:
+            r = subprocess.run(["testparm", "-s", "--parameter-name", name],
+                               capture_output=True, text=True, timeout=30)
+            return (r.stdout or "").strip()
+        except Exception:
+            return ""
+    try:
+        u = pwd.getpwnam(param("force user"))
+    except KeyError:
+        return None
+    gid = u.pw_gid
+    try:
+        gid = grp.getgrnam(param("force group").lstrip("+@")).gr_gid
+    except KeyError:
+        pass
+    return u.pw_uid, gid
+
+
+def _smb_mkdir(path, root):
+    """Create the folder for a new share, owned the way Samba will write.
+
+    On a mergerfs pool the folder is made on every branch, not just the one
+    the pool would pick: under an existing-path create policy, files only ever
+    land on disks that already have the folder, so one made on a single disk
+    fills that disk and nothing else."""
+    owner = _smb_force_owner()
+    if not owner:
+        st = os.stat(os.path.dirname(path))
+        owner = (st.st_uid, st.st_gid)
+    targets = [path]
+    try:
+        mount = subprocess.run(["findmnt", "-n", "-o", "TARGET,FSTYPE", "-T", root],
+                               capture_output=True, text=True, timeout=10
+                               ).stdout.split()
+        if len(mount) == 2 and mount[1] == "fuse.mergerfs":
+            raw = os.getxattr(os.path.join(mount[0], ".mergerfs"),
+                              "user.mergerfs.branches").decode()
+            rel = os.path.relpath(path, mount[0])
+            for br in raw.split(":"):
+                br = br.split("=")[0]
+                if os.path.isdir(br):
+                    targets.append(os.path.join(br, rel))
+    except Exception:
+        pass
+    for t in targets:
+        # one level at a time so every folder made here gets the owner
+        missing = []
+        d = t
+        while not os.path.isdir(d):
+            missing.append(d)
+            d = os.path.dirname(d)
+        for m in reversed(missing):
+            os.mkdir(m, 0o775)
+            os.chown(m, *owner)
+            os.chmod(m, 0o775)
 
 
 def q_smb_access(p):
     _smb_need()
     st = _smb_access_load()
     _smb_access_apply(st)               # also creates any missing include file
-    shares = _smb_shares()
+    shares = _smb_shares(st)
     users = []
     for name, on in sorted(_smb_passdb().items()):
         if not _smb_managed(name):
@@ -1520,14 +1657,28 @@ def q_smb_access(p):
                       "access": {s["name"]: mine.get(s["name"])
                                  if mine.get(s["name"]) in SMB_LEVELS
                                  else s["default"] for s in shares}})
-    return {"shares": shares, "users": users}
+    sections, creatable = _smb_conf_sections()
+    roots = _smb_roots(sections)
+    folders = []
+    for root in roots:
+        try:
+            for n in sorted(os.listdir(root)):
+                full = os.path.join(root, n)
+                if (not n.startswith(".") and n != "lost+found"
+                        and os.path.isdir(full) and full not in folders):
+                    folders.append(full)
+        except OSError:
+            pass
+    return {"shares": shares, "users": users, "can_create": creatable,
+            "roots": roots, "folders": folders[:200]}
 
 
 def q_smb_access_set(p):
     _smb_need()
     name = _smb_name(p)
     _smb_need_managed(name)
-    known = {s["name"] for s in _smb_shares()}
+    st = _smb_access_load()
+    known = {s["name"] for s in _smb_shares(st)}
     access = p.get("access")
     if not isinstance(access, dict) or not access:
         raise ValueError("no access levels given")
@@ -1538,7 +1689,6 @@ def q_smb_access_set(p):
         if lvl not in SMB_LEVELS:
             raise ValueError("access must be none, read or write")
         clean[share] = lvl
-    st = _smb_access_load()
     st["users"].setdefault(name, {}).update(clean)
     _smb_access_save(st)
     _smb_access_apply(st)
@@ -1547,7 +1697,77 @@ def q_smb_access_set(p):
     return {"name": name, "access": clean}
 
 
+def q_smb_share_create(p):
+    _smb_need()
+    sections, creatable = _smb_conf_sections()
+    if not creatable:
+        raise ValueError("smb.conf does not include the dashboard's share file "
+                         f"- add this as its last line: include = {SMB_SHARES_CONF}")
+    name = str(p.get("name") or "")
+    if not _SMB_SHARE_RE.match(name) or name.lower() in _SMB_RESERVED:
+        raise ValueError("a share name is 1-40 letters, digits, '-' or '_'")
+    st = _smb_access_load()
+    taken = {x["name"].lower() for x in sections} | {n.lower() for n in st["shares"]}
+    if name.lower() in taken:
+        raise ValueError(f"there is already a share called '{name}'")
+    if len(st["shares"]) >= SMB_MAX_SHARES:
+        raise ValueError("too many shares")
+    default = p.get("default")
+    if default not in SMB_LEVELS:
+        raise ValueError("default access must be none, read or write")
+    path = p.get("path")
+    if (not isinstance(path, str) or not path.startswith("/") or len(path) > 400
+            or path != path.strip()
+            or any(ord(c) < 32 or c in '%"' for c in path)):
+        raise ValueError("give the folder as a full path, like /mnt/storage/photos")
+    # Resolved before it is checked, so a symlink or a .. cannot point the
+    # share outside what is already exported.
+    real = os.path.realpath(path)
+    root = next((r for r in _smb_roots(sections)
+                 if real == r or real.startswith(r.rstrip("/") + "/")), None)
+    if not root:
+        raise ValueError("the folder has to be inside one that is already "
+                         "shared: " + ", ".join(_smb_roots(sections)))
+    if os.path.lexists(real) and not os.path.isdir(real):
+        raise ValueError("that path exists and is not a folder")
+    if not os.path.isdir(real):
+        if not p.get("create"):
+            raise ValueError("that folder does not exist - tick 'create it'")
+        try:
+            _smb_mkdir(real, root)
+        except OSError as e:
+            raise ValueError(f"could not create the folder: {e.strerror or e}")
+    st["shares"][name] = {"path": real, "default": default}
+    _smb_access_save(st)
+    _smb_access_apply(st)
+    audit(str(p.get("actor") or "?"),
+          f"SMB share create {name} -> {real} (default {default})")
+    return {"name": name, "path": real, "default": default}
+
+
+def q_smb_share_delete(p):
+    _smb_need()
+    name = str(p.get("name") or "")
+    st = _smb_access_load()
+    if name not in st["shares"]:
+        raise ValueError(f"'{name}' is not a share the dashboard created - "
+                         "shares written into smb.conf are removed there")
+    del st["shares"][name]
+    for access in st["users"].values():
+        access.pop(name, None)
+    _smb_access_save(st)
+    try:
+        os.unlink(os.path.join(SMB_ACCESS_DIR, name + ".conf"))
+    except OSError:
+        pass
+    _smb_access_apply(st, closing=(name,))
+    audit(str(p.get("actor") or "?"), f"SMB share delete {name} (folder kept)")
+    return {"name": name}
+
+
 QUERIES = {
+    "smb.share.create": q_smb_share_create,
+    "smb.share.delete": q_smb_share_delete,
     "smb.status": q_smb_status,
     "smb.list":   q_smb_list,
     "smb.create": q_smb_create,

@@ -1382,6 +1382,18 @@ color:var(--muted)}
 .us-actions{display:flex;gap:6px;justify-content:flex-end}
 .us-grid td.cell select{min-width:96px}
 .us-path{color:var(--muted);font-size:11px;font-weight:400}
+.us-rm{border:0;background:none;color:var(--muted);cursor:pointer;font-size:11px;
+padding:0 0 0 6px;text-decoration:underline}
+.us-rm:hover{color:var(--bad)}
+.us-newshare{margin-top:12px;max-width:860px}
+.us-newrow{display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end}
+.us-newrow>div{flex:0 1 190px;min-width:150px}
+.us-newrow>div.grow{flex:1 1 280px}
+.us-newrow .fi{width:100%}
+.us-card label.us-check{display:flex;align-items:center;gap:8px;margin-top:12px;
+color:var(--fg);font-size:13px;cursor:pointer}
+.us-card label.us-check input{width:16px;height:16px;flex:none;
+accent-color:var(--accent)}
 /* Every service is a column, so the matrix outgrows the page sooner or later.
    Keep the Save/Sync buttons pinned to the right edge rather than letting them
    be the first thing to scroll out of sight. */
@@ -1449,6 +1461,27 @@ credentials they use here.</div>
 <div class="sub">What each SMB login may do on each network share. Applies
 straight away; anyone connected to a share that changes is reconnected.</div>
 <div class="us-grid"><table id="smb"></table></div>
+<div class="us-card us-newshare" id="smbnew" style="display:none">
+  <h3>New share</h3>
+  <p class="note" id="smbroots"></p>
+  <div class="us-newrow">
+    <div><label for="ns-name">Share name</label>
+      <input class="fi" id="ns-name" autocomplete="off" placeholder="photos"
+             maxlength="40"></div>
+    <div class="grow"><label for="ns-path">Folder</label>
+      <input class="fi" id="ns-path" autocomplete="off" list="ns-folders">
+      <datalist id="ns-folders"></datalist></div>
+    <div><label for="ns-default">Everyone else gets</label>
+      <select class="fi" id="ns-default">
+        <option value="none">No access</option>
+        <option value="read">Read only</option>
+        <option value="write">Read &amp; write</option>
+      </select></div>
+  </div>
+  <label class="us-check"><input type="checkbox" id="ns-create" checked>
+    Create the folder if it does not exist</label>
+  <div style="margin-top:12px"><button class="fb" id="ns-go">Create share</button></div>
+</div>
 </div>
 
 <div class="sec">Services</div>
@@ -1584,11 +1617,26 @@ const SMB_LEVELS = [["none", "No access"], ["read", "Read only"],
                     ["write", "Read & write"]];
 
 function renderSmb(d) {
-  $("#smbwrap").style.display = d.available && d.shares.length ? "" : "none";
-  if (!d.available || !d.shares.length) return;
+  const any = d.available && (d.shares.length || d.can_create);
+  $("#smbwrap").style.display = any ? "" : "none";
+  if (!any) return;
+  $("#smbnew").style.display = d.can_create ? "" : "none";
+  if (d.can_create) {
+    $("#smbroots").textContent = "Shares a folder inside " + d.roots.join(" or ") +
+      " under its own name. Removing a share later keeps the folder and its files.";
+    $("#ns-folders").innerHTML =
+      d.folders.map(f => `<option value="${esc(f)}">`).join("");
+    if (!$("#ns-path").value && d.roots.length)
+      $("#ns-path").value = d.roots[0].replace(/\/$/, "") + "/";
+  }
+  $("#smb").parentElement.style.display = d.shares.length ? "" : "none";
+  if (!d.shares.length) return;
   let h = "<thead><tr><th>SMB login</th>";
   for (const s of d.shares)
-    h += `<th class="svc">${esc(s.name)}<br><span class="us-path">${esc(s.path)}</span></th>`;
+    h += `<th class="svc">${esc(s.name)}` +
+         (s.created ? `<button class="us-rm" data-rmshare="${esc(s.name)}" ` +
+                      `title="Stop sharing this folder">remove</button>` : "") +
+         `<br><span class="us-path">${esc(s.path)}</span></th>`;
   h += "<th></th></tr></thead><tbody>";
   if (!d.users.length)
     h += `<tr><td colspan="${d.shares.length + 2}">No SMB logins yet - tick ` +
@@ -1667,6 +1715,28 @@ document.addEventListener("click", async e => {
     } catch (err) { alert(err.message); e.target.disabled = false; }
     return;
   }
+  if (e.target.id === "ns-go") {
+    e.target.disabled = true;
+    try {
+      await api("/api/usersync/smbshare", {
+        name: $("#ns-name").value, path: $("#ns-path").value,
+        default: $("#ns-default").value, create: $("#ns-create").checked});
+      $("#ns-name").value = ""; $("#ns-path").value = "";
+      await refreshSmb();
+    } catch (err) { alert(err.message); }
+    e.target.disabled = false;
+    return;
+  }
+  if (e.target.dataset.rmshare) {
+    const name = e.target.dataset.rmshare;
+    if (!confirm(`Stop sharing "${name}"? Anyone connected to it is ` +
+                 "disconnected. The folder and its files are kept.")) return;
+    try {
+      await api("/api/usersync/smbshare/delete", {name});
+      await refreshSmb();
+    } catch (err) { alert(err.message); }
+    return;
+  }
   if (e.target.id === "syncall") { askAndSync(ST.users.map(u => u.name)); return; }
   if (e.target.id === "mcancel") { $("#modal").classList.remove("on"); return; }
   if (e.target.id === "mgo") {
@@ -1719,7 +1789,9 @@ def smb_access():
     except ApiError as e:
         return {"available": False, "why": str(e), "shares": [], "users": []}
     return {"available": True, "why": "", "shares": d.get("shares") or [],
-            "users": d.get("users") or []}
+            "users": d.get("users") or [],
+            "can_create": bool(d.get("can_create")),
+            "roots": d.get("roots") or [], "folders": d.get("folders") or []}
 
 
 # ---------------------------------------------------------------- routes
@@ -1871,6 +1943,25 @@ def handle_post(h, path):
             _runner("smb.access.set", {"name": str(body.get("user") or ""),
                                        "access": body.get("access") or {},
                                        "actor": me})
+        except ApiError as e:
+            _json(h, {"error": str(e)}, 400)
+            return True
+        _json(h, {"ok": True})
+        return True
+
+    if path in ("/api/usersync/smbshare", "/api/usersync/smbshare/delete"):
+        # Name, folder and level are all re-checked by the runner against the
+        # live smb.conf; nothing here is trusted on the way through.
+        try:
+            if path.endswith("/delete"):
+                _runner("smb.share.delete", {"name": str(body.get("name") or ""),
+                                             "actor": me})
+            else:
+                _runner("smb.share.create", {
+                    "name": str(body.get("name") or "").strip(),
+                    "path": str(body.get("path") or "").strip(),
+                    "default": body.get("default"),
+                    "create": bool(body.get("create")), "actor": me})
         except ApiError as e:
             _json(h, {"error": str(e)}, 400)
             return True

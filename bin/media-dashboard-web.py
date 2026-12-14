@@ -184,6 +184,9 @@ _qbit_session = {"cookie": ""}
 _qbit_lock = threading.Lock()
 
 
+_qbit_refused = {"sig": "", "until": 0.0}
+
+
 def _qbit_login():
     """A fresh qBittorrent session cookie, or "" when none can be had.
 
@@ -196,6 +199,12 @@ def _qbit_login():
     base = qbit_base()
     if not (user and base):
         return ""
+    # qBittorrent bans an address that keeps failing to log in, and this is
+    # called on every poll of the downloads panel. So a login that was just
+    # refused is not retried for a while - unless the stored one has changed.
+    sig = hashlib.sha256(f"{base}\0{user}\0{pw}".encode()).hexdigest()
+    if _qbit_refused["sig"] == sig and time.time() < _qbit_refused["until"]:
+        return ""
     try:
         out = subprocess.run(
             ["curl", "-sf", "-i", "--max-time", "6",
@@ -206,8 +215,12 @@ def _qbit_login():
     except Exception:
         return ""
     if out.returncode != 0 or "Ok." not in out.stdout:
-        return ""                        # wrong password, or a login ban
-    m = re.search(r"^set-cookie:\s*(SID=[^;\r\n]+)", out.stdout, re.I | re.M)
+        # wrong password, or a login ban
+        _qbit_refused.update(sig=sig, until=time.time() + 600)
+        return ""
+    # "SID" on qBittorrent 4, "QBT_SID_<port>" on 5.
+    m = re.search(r"^set-cookie:\s*((?:QBT_)?SID[^=;\s]*=[^;\r\n]+)",
+                  out.stdout, re.I | re.M)
     return m.group(1) if m else ""
 
 

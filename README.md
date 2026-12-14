@@ -101,7 +101,7 @@ writes, so it is right on any host.
 | **Library** | Your Jellyfin library, browsable and searchable |
 | **App store** | Deploy helper scripts and Docker stacks; browse and install apt packages on the host or in any container |
 | **Files** | Browse and download from the storage this host shares into its guests |
-| **Users / User sync** | One account list, provisioned out to Jellyfin, Jellyseerr, Grafana, Immich and others - including logins for the host's own SMB shares, when Samba is installed |
+| **Users / User sync** | One account list, provisioned out to Jellyfin, Jellyseerr, Grafana, Immich and others - including logins for the host's own SMB shares, per-share access and new shares, when Samba is installed |
 | **Credentials** | A small store for your own logins — add, edit, reveal, copy — grouped by category and searchable |
 | **Dashboards** | Other web UIs plugged into this one — embedded, or served through it so they need no public URL at all |
 | **Routing** | Read and edit Cloudflare Tunnel routes, with each route shown as the service it publishes |
