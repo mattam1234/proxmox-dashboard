@@ -223,7 +223,11 @@ def legacy_blocks():
 
 # -------------------------------------------------------------------- page
 CSS = """
-.cr .bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:14px}
+/* The shared core has its own .bar - a 6px progress track with overflow hidden.
+   This toolbar shares the name, so undo those three properties or the search
+   box and the Add button are clipped down to a sliver. */
+.cr .bar{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:0 0 14px;
+  height:auto;overflow:visible;background:none;border-radius:0}
 .cr .search{flex:1 1 220px;min-width:0;padding:9px 11px;border:1px solid var(--line);
   border-radius:9px;background:var(--card);color:var(--fg);font:inherit;font-size:14px}
 .cr .search:focus{outline:2px solid var(--accent);outline-offset:1px}
@@ -263,14 +267,18 @@ CSS = """
 
 .cr .legacy table{width:100%;border-collapse:collapse;background:var(--card);
   border:1px solid var(--line);border-radius:9px;overflow:hidden}
+/* white-space:normal because the core makes every td nowrap, which pushed
+   these rows - long keys and all - off the side of a phone. */
 .cr .legacy td{padding:7px 10px;border-bottom:1px solid var(--line);font-size:12px;
   font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
-  word-break:break-word}
+  white-space:normal;overflow-wrap:anywhere;word-break:break-word}
 .cr .legacy tr:last-child td{border-bottom:0}
 
-.cr .modal{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;
-  align-items:center;justify-content:center;padding:16px;z-index:50}
-.cr .modal.on{display:flex}
+/* The dialog is <div class="modal cr"> - it is the .cr element, not inside
+   one - so these are compound selectors, not descendant ones. */
+.cr.modal{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none;
+  align-items:center;justify-content:center;padding:16px;z-index:80}
+.cr.modal.on{display:flex}
 .cr .box{background:var(--card);border:1px solid var(--line);border-radius:13px;
   padding:18px;width:min(460px,100%);max-height:92vh;overflow:auto}
 .cr .box h2{margin:0 0 12px;font-size:16px}
@@ -290,7 +298,7 @@ CSS = """
 .cr .fld{grid-template-columns:58px minmax(0,1fr) auto}
 }
 @media (max-width:620px){
-.cr .modal{padding:0;align-items:flex-end}
+.cr.modal{padding:0;align-items:flex-end}
 .cr .box{border-radius:16px 16px 0 0;border-width:1px 0 0;
   padding:18px 16px calc(18px + env(safe-area-inset-bottom))}
 .cr .acts{flex-direction:column-reverse}

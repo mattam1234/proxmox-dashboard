@@ -15,8 +15,10 @@ therefore only ask for work this runner already knew how to do, against
 targets that already exist.
 """
 import base64
+import grp
 import json
 import os
+import pwd
 import re
 import shutil
 import subprocess
@@ -1201,7 +1203,359 @@ def q_pve_many(p):
     return _pve_many(clean)
 
 
+# ---- samba accounts (user sync's "SMB share" service)
+#
+# The one place the query spool carries writes. User sync's adapters are
+# synchronous - create, then record the id, then push the password - and a job
+# would leave the password sitting in a spool file and a log for a week. A
+# query is consumed (unlinked) before it is served and its answer never echoes
+# a parameter, so the password is on disk, root-only, for a fraction of a
+# second.
+#
+# Two rules keep this from being a way to edit arbitrary accounts:
+#   * an account is only ever touched if this code created it, which it marks
+#     in the GECOS field - root, service users and hand-made Samba logins are
+#     refused by name;
+#   * accounts are made with no shell, no home and no Unix password, so the
+#     only thing one can do is authenticate to Samba.
+SMB_GROUP = "smbusers"
+SMB_MARK = "media-dashboard smb user"
+_SMB_NAME_RE = re.compile(r"^[a-z_][a-z0-9_.-]{0,31}$")
+_SMB_PW_MAX = 256
+
+
+def _smb_why():
+    """'' when Samba accounts can be managed here, else the reason they cannot."""
+    for tool in ("smbpasswd", "pdbedit", "useradd", "userdel"):
+        if not shutil.which(tool):
+            return "Samba is not installed on this host"
+    try:
+        grp.getgrnam(SMB_GROUP)
+    except KeyError:
+        return (f"no '{SMB_GROUP}' group on this host - the shares in smb.conf "
+                f"should allow it with: valid users = @{SMB_GROUP}")
+    return ""
+
+
+def _smb_need():
+    why = _smb_why()
+    if why:
+        raise ValueError(why)
+
+
+def _smb_name(p):
+    name = str(p.get("name") or "")
+    if not _SMB_NAME_RE.match(name):
+        raise ValueError("that username cannot be used for an SMB account - it "
+                         "must start with a letter and use only a-z, 0-9, "
+                         "'.', '_' and '-'")
+    return name
+
+
+def _smb_password(p):
+    pw = p.get("password")
+    if not isinstance(pw, str) or not pw or len(pw) > _SMB_PW_MAX:
+        raise ValueError("a password is required")
+    # It is fed to smbpasswd on stdin, one line per prompt.
+    if any(c in pw for c in "\n\r\0"):
+        raise ValueError("the password contains a character Samba cannot take")
+    return pw
+
+
+def _smb_unix(name):
+    try:
+        return pwd.getpwnam(name)
+    except KeyError:
+        return None
+
+
+def _smb_managed(name):
+    """The Unix account, but only if this code made it."""
+    u = _smb_unix(name)
+    if u and u.pw_uid >= 100 and u.pw_gecos.split(",")[0] == SMB_MARK:
+        return u
+    return None
+
+
+def _smb_need_managed(name):
+    if not _smb_managed(name):
+        raise ValueError(f"'{name}' is not an SMB account the dashboard created "
+                         "- refusing to touch it")
+
+
+def _smb_cmd(argv, stdin=None):
+    """Run one Samba/shadow tool. Never a shell, never a secret on argv."""
+    try:
+        r = subprocess.run(argv, input=stdin, capture_output=True, text=True,
+                           timeout=30)
+    except Exception as e:
+        raise ValueError(f"{argv[0]} failed to run: {e}")
+    if r.returncode != 0:
+        tail = ((r.stderr or "") + (r.stdout or "")).strip().splitlines()
+        raise ValueError(f"{argv[0]}: {tail[-1][:160] if tail else 'failed'}")
+    return r.stdout or ""
+
+
+def _smb_passdb():
+    """{name: enabled} for every account in Samba's own database."""
+    out = {}
+    # smbpasswd format: name:uid:LM:NT:[flags]:LCT-...  The hashes are dropped
+    # here and never leave this function.
+    for line in _smb_cmd(["pdbedit", "-L", "-w"]).splitlines():
+        f = line.split(":")
+        if len(f) >= 5 and f[4].startswith("["):
+            out[f[0]] = "D" not in f[4]
+    return out
+
+
+def _smb_set_password(name, pw):
+    _smb_cmd(["smbpasswd", "-s", name], stdin=f"{pw}\n{pw}\n")
+
+
+def q_smb_status(p):
+    why = _smb_why()
+    return {"available": not why, "why": why}
+
+
+def q_smb_list(p):
+    _smb_need()
+    return [{"name": n, "enabled": on}
+            for n, on in sorted(_smb_passdb().items()) if _smb_managed(n)]
+
+
+def q_smb_create(p):
+    _smb_need()
+    name, pw = _smb_name(p), _smb_password(p)
+    made = False
+    if _smb_unix(name):
+        if not _smb_managed(name):
+            raise ValueError(f"this host already has a system account called "
+                             f"'{name}' - it cannot double as an SMB login")
+    else:
+        _smb_cmd(["useradd", "--system", "--no-create-home",
+                  "--shell", "/usr/sbin/nologin", "--gid", SMB_GROUP,
+                  "--comment", SMB_MARK, name])
+        made = True
+    try:
+        _smb_cmd(["smbpasswd", "-s", "-a", name], stdin=f"{pw}\n{pw}\n")
+        _smb_cmd(["smbpasswd", "-e", name])
+    except ValueError:
+        if made:                        # do not leave half an account behind
+            subprocess.run(["userdel", name], capture_output=True)
+        raise
+    audit(str(p.get("actor") or "?"), f"SMB create {name}")
+    return {"name": name}
+
+
+def q_smb_passwd(p):
+    _smb_need()
+    name, pw = _smb_name(p), _smb_password(p)
+    _smb_need_managed(name)
+    if name not in _smb_passdb():
+        raise ValueError(f"'{name}' has no Samba account")
+    _smb_set_password(name, pw)
+    audit(str(p.get("actor") or "?"), f"SMB password {name}")
+    return {"name": name}
+
+
+def q_smb_enable(p):
+    _smb_need()
+    name = _smb_name(p)
+    _smb_need_managed(name)
+    on = bool(p.get("enabled"))
+    _smb_cmd(["smbpasswd", "-e" if on else "-d", name])
+    audit(str(p.get("actor") or "?"), f"SMB {'enable' if on else 'disable'} {name}")
+    return {"name": name, "enabled": on}
+
+
+def q_smb_delete(p):
+    _smb_need()
+    name = _smb_name(p)
+    _smb_need_managed(name)
+    if name in _smb_passdb():
+        _smb_cmd(["smbpasswd", "-x", name])
+    _smb_cmd(["userdel", name])
+    st = _smb_access_load()
+    if st["users"].pop(name, None) is not None:
+        _smb_access_save(st)
+    _smb_access_apply(st)
+    audit(str(p.get("actor") or "?"), f"SMB delete {name}")
+    return {"name": name}
+
+
+# ---- samba share access (who may read or write which share)
+#
+# smb.conf stays hand-written. A share opts in to being managed here by
+# including a file from SMB_ACCESS_DIR named after itself:
+#
+#     [fileshare]
+#        path = /mnt/storage/fileshare
+#        valid users = @smbusers
+#        read only = no
+#        include = /etc/samba/dashboard/fileshare.conf
+#
+# and this code only ever writes those included files. Each holds three lists
+# of dashboard-made accounts - `invalid users` (no access), `read list`
+# (read-only, even on a writable share) and `write list` (may write, even on a
+# read-only share). Anyone in none of them, hand-made logins included, keeps
+# whatever the share's own section says, so an empty file changes nothing.
+SMB_CONF = "/etc/samba/smb.conf"
+SMB_ACCESS_DIR = "/etc/samba/dashboard"
+SMB_ACCESS_STATE = os.path.join(SMB_ACCESS_DIR, "access.json")
+SMB_LEVELS = ("none", "read", "write")
+_SMB_SHARE_RE = re.compile(r"^[A-Za-z0-9_-]{1,40}$")
+_SMB_TRUE = {"yes", "true", "1", "on"}
+_SMB_HEAD = ("# Written by media-dashboard (User sync > SMB share access).\n"
+             "# Do not edit - it is regenerated on every change.\n")
+
+
+def _smb_shares():
+    """Shares in smb.conf that include their dashboard access file."""
+    try:
+        with open(SMB_CONF) as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return []
+    out, cur = [], None
+    for raw in lines:
+        line = raw.strip()
+        if not line or line[0] in "#;":
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            cur = {"name": line[1:-1].strip(), "path": "", "ro": True,
+                   "managed": False}
+            out.append(cur)
+            continue
+        if cur is None or "=" not in line:
+            continue
+        key, val = (s.strip() for s in line.split("=", 1))
+        key = " ".join(key.lower().split())
+        if key == "path":
+            cur["path"] = val
+        elif key == "read only":
+            cur["ro"] = val.lower() in _SMB_TRUE
+        elif key in ("writable", "writeable", "write ok"):
+            cur["ro"] = val.lower() not in _SMB_TRUE
+        elif key == "include":
+            want = os.path.join(SMB_ACCESS_DIR, cur["name"] + ".conf")
+            cur["managed"] = cur["managed"] or val == want
+    return [{"name": s["name"], "path": s["path"],
+             "default": "read" if s["ro"] else "write"}
+            for s in out if s["managed"] and _SMB_SHARE_RE.match(s["name"])]
+
+
+def _smb_access_load():
+    try:
+        with open(SMB_ACCESS_STATE) as f:
+            st = json.load(f)
+        users = st.get("users") if isinstance(st, dict) else None
+        if isinstance(users, dict):
+            return {"users": {str(n): dict(a) for n, a in users.items()
+                              if isinstance(a, dict)}}
+    except (OSError, ValueError):
+        pass
+    return {"users": {}}
+
+
+def _smb_access_save(st):
+    os.makedirs(SMB_ACCESS_DIR, mode=0o755, exist_ok=True)
+    tmp = SMB_ACCESS_STATE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1, sort_keys=True)
+    os.replace(tmp, SMB_ACCESS_STATE)
+
+
+def _smb_access_apply(st=None):
+    """Make the included files match the stored choices; reload Samba and
+    drop open connections to any share whose rules actually changed, so a
+    revoked user is not left holding the access they connected with."""
+    st = st or _smb_access_load()
+    shares = _smb_shares()
+    if not shares:
+        return
+    os.makedirs(SMB_ACCESS_DIR, mode=0o755, exist_ok=True)
+    changed = []
+    for s in shares:
+        lists = {lvl: [] for lvl in SMB_LEVELS}
+        for name in sorted(st["users"]):
+            lvl = st["users"][name].get(s["name"])
+            if lvl in lists and _SMB_NAME_RE.match(name) and _smb_managed(name):
+                lists[lvl].append(name)
+        body = _SMB_HEAD
+        for key, lvl in (("invalid users", "none"), ("read list", "read"),
+                         ("write list", "write")):
+            if lists[lvl]:
+                body += f"{key} = {' '.join(lists[lvl])}\n"
+        path = os.path.join(SMB_ACCESS_DIR, s["name"] + ".conf")
+        try:
+            with open(path) as f:
+                same = f.read() == body
+        except OSError:
+            same = False
+        if same:
+            continue
+        with open(path + ".tmp", "w") as f:
+            f.write(body)
+        os.replace(path + ".tmp", path)
+        changed.append(s["name"])
+    if changed and shutil.which("smbcontrol"):
+        subprocess.run(["smbcontrol", "all", "reload-config"],
+                       capture_output=True, timeout=30)
+        for share in changed:
+            subprocess.run(["smbcontrol", "smbd", "close-share", share],
+                           capture_output=True, timeout=30)
+
+
+def q_smb_access(p):
+    _smb_need()
+    st = _smb_access_load()
+    _smb_access_apply(st)               # also creates any missing include file
+    shares = _smb_shares()
+    users = []
+    for name, on in sorted(_smb_passdb().items()):
+        if not _smb_managed(name):
+            continue
+        mine = st["users"].get(name) or {}
+        users.append({"name": name, "enabled": on,
+                      "access": {s["name"]: mine.get(s["name"])
+                                 if mine.get(s["name"]) in SMB_LEVELS
+                                 else s["default"] for s in shares}})
+    return {"shares": shares, "users": users}
+
+
+def q_smb_access_set(p):
+    _smb_need()
+    name = _smb_name(p)
+    _smb_need_managed(name)
+    known = {s["name"] for s in _smb_shares()}
+    access = p.get("access")
+    if not isinstance(access, dict) or not access:
+        raise ValueError("no access levels given")
+    clean = {}
+    for share, lvl in access.items():
+        if share not in known:
+            raise ValueError(f"'{share}' is not a share the dashboard manages")
+        if lvl not in SMB_LEVELS:
+            raise ValueError("access must be none, read or write")
+        clean[share] = lvl
+    st = _smb_access_load()
+    st["users"].setdefault(name, {}).update(clean)
+    _smb_access_save(st)
+    _smb_access_apply(st)
+    audit(str(p.get("actor") or "?"), "SMB access " + name + " -> " +
+          ",".join(f"{k}={v}" for k, v in sorted(clean.items())))
+    return {"name": name, "access": clean}
+
+
 QUERIES = {
+    "smb.status": q_smb_status,
+    "smb.list":   q_smb_list,
+    "smb.create": q_smb_create,
+    "smb.passwd": q_smb_passwd,
+    "smb.enable": q_smb_enable,
+    "smb.delete": q_smb_delete,
+    "smb.access": q_smb_access,
+    "smb.access.set": q_smb_access_set,
     "apt.search": q_apt_search,
     "apt.policy": q_apt_policy,
     "apt.show":   q_apt_show,
@@ -1214,7 +1568,8 @@ QUERIES = {
 
 
 def serve_queries():
-    """Answer any spooled read-only lookups. Called between job sweeps."""
+    """Answer any spooled lookups (and the smb.* account writes, see above).
+    Called between job sweeps."""
     try:
         names = sorted(n for n in os.listdir(QUERY_DIR) if n.endswith(".json"))
     except OSError:

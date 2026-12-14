@@ -771,10 +771,117 @@ class Gameyfin(Adapter):
                    {"username": uid})
 
 
+RUNNER_QUERY_DIR = "/var/lib/media-dashboard/queries"
+RUNNER_WAIT = 20
+
+
+def _runner(kind, params):
+    """Ask the privileged runner to do something and wait for its answer.
+
+    Same spool as mdash_packages.ask(), with two differences because these
+    requests can carry a password: the file is created 0600, and a request the
+    runner never picked up is removed again rather than left lying there.
+    """
+    qid = f"{int(time.time())}-{os.urandom(4).hex()}"
+    req = os.path.join(RUNNER_QUERY_DIR, qid + ".json")
+    out = os.path.join(RUNNER_QUERY_DIR, qid + ".out")
+    try:
+        os.makedirs(RUNNER_QUERY_DIR, exist_ok=True)
+        fd = os.open(req + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"id": qid, "kind": kind, "params": params}, f)
+        os.replace(req + ".tmp", req)
+    except OSError as e:
+        raise ApiError(f"could not reach the runner: {e}")
+    deadline = time.time() + RUNNER_WAIT
+    while time.time() < deadline:
+        try:
+            with open(out) as f:
+                ans = json.load(f)
+        except (OSError, ValueError):
+            time.sleep(0.05)
+            continue
+        try:
+            os.unlink(out)
+        except OSError:
+            pass
+        if ans.get("ok"):
+            return ans.get("data")
+        raise ApiError(ans.get("error") or "the runner refused")
+    try:
+        os.unlink(req)
+    except OSError:
+        pass
+    raise ApiError("the runner did not answer in time - check that "
+                   "media-dashboard-runner.service is running")
+
+
+class Samba(Adapter):
+    """The SMB file shares served by this host itself.
+
+    Not an HTTP API: a Samba login is a Unix account plus an entry in Samba's
+    password database, both of which need root, and the web UI runs under
+    ProtectSystem=strict. So every verb is a request to the runner
+    (smb.* in media-dashboard-runner.py), which creates shell-less, home-less
+    accounts in the `smbusers` group and refuses to touch any account it did
+    not create itself.
+
+    Usernames are lower-cased on the way out - Unix account names are, and SMB
+    logins are case-insensitive anyway, so `Alice` here signs in as `alice`.
+    There is no admin role to map and no email: what a login may read or write
+    is decided per share in smb.conf, not per user.
+    """
+    KEY, LABEL = "samba", "SMB share"
+    NOTE = ("Network file shares on this host (Windows, macOS, Linux). Gives "
+            "the user a login for the shares; what each share allows is set "
+            "in smb.conf.")
+    _status = (0.0, None)              # (when, answer) - one probe per 30 s
+
+    @property
+    def base(self):
+        return "smb://" + os.uname().nodename
+
+    def ready(self):
+        when, ans = Samba._status
+        if ans is None or time.time() - when > 30:
+            try:
+                ans = _runner("smb.status", {})
+            except ApiError as e:
+                return False, str(e)
+            Samba._status = (time.time(), ans)
+        if not ans.get("available"):
+            return False, ans.get("why") or "Samba is not set up on this host"
+        return True, ""
+
+    @staticmethod
+    def _unix(name):
+        return (name or "").lower()
+
+    def list_users(self):
+        return [{"id": r["name"], "name": r["name"], "email": None,
+                 "enabled": bool(r.get("enabled")), "admin": False}
+                for r in (_runner("smb.list", {}) or [])]
+
+    def create(self, name, password, email, admin):
+        r = _runner("smb.create", {"name": self._unix(name),
+                                   "password": password})
+        return r["name"]
+
+    def set_password(self, uid, password):
+        _runner("smb.passwd", {"name": uid, "password": password})
+
+    def set_enabled(self, uid, enabled):
+        _runner("smb.enable", {"name": uid, "enabled": bool(enabled)})
+
+    def delete(self, uid):
+        _runner("smb.delete", {"name": uid})
+
+
 # Sync order matters in one place: Jellyseerr imports the Jellyfin account, so
 # Jellyfin has to be provisioned first. Dict order is the sync order.
 ADAPTERS = {a.KEY: a for a in
-            (Jellyfin, Jellyseerr, Immich, Grafana, Romm, Dispatcharr, Gameyfin)}
+            (Jellyfin, Jellyseerr, Immich, Grafana, Romm, Dispatcharr, Gameyfin,
+             Samba)}
 
 # Applications with exactly one login for everybody. Listed so the UI can say
 # why they are absent instead of leaving a gap the admin has to wonder about.
@@ -1257,7 +1364,8 @@ text-align:left;white-space:nowrap}
 .us-grid tr:last-child td{border-bottom:none}
 .us-grid th{font-weight:600;font-size:12px;color:var(--muted);
 background:color-mix(in srgb,var(--card) 60%,var(--bg))}
-.us-grid th.svc{text-align:center;min-width:104px}
+.us-grid th.svc{text-align:center;min-width:76px}
+#grid th.svc,#grid td.cell{padding-left:6px;padding-right:6px}
 .us-grid td.cell{text-align:center}
 .us-user{font-weight:600}
 .us-mail{color:var(--muted);font-size:12px;font-weight:400}
@@ -1272,6 +1380,16 @@ color:var(--muted)}
 .us-tag.adopted{color:var(--warn)} .us-tag.disabled{color:var(--warn)}
 .us-tag.orphan{color:var(--warn)} .us-tag.unavailable{color:var(--muted)}
 .us-actions{display:flex;gap:6px;justify-content:flex-end}
+.us-grid td.cell select{min-width:96px}
+.us-path{color:var(--muted);font-size:11px;font-weight:400}
+/* Every service is a column, so the matrix outgrows the page sooner or later.
+   Keep the Save/Sync buttons pinned to the right edge rather than letting them
+   be the first thing to scroll out of sight. */
+@media (min-width:761px){
+#grid th:last-child,#grid td:last-child{position:sticky;right:0;z-index:1;
+background:var(--card);box-shadow:-1px 0 0 var(--line)}
+#grid th:last-child{background:color-mix(in srgb,var(--card) 60%,var(--bg))}
+}
 .us-svc{display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));
 gap:var(--gap)}
 .us-card{border:1px solid var(--line);border-radius:var(--r);background:var(--card);
@@ -1325,6 +1443,13 @@ credentials they use here.</div>
   <button class="fb" id="syncall">Sync everyone</button>
 </div>
 <div id="out" style="margin-top:14px"></div>
+
+<div id="smbwrap" style="display:none">
+<div class="sec">SMB share access</div>
+<div class="sub">What each SMB login may do on each network share. Applies
+straight away; anyone connected to a share that changes is reconnected.</div>
+<div class="us-grid"><table id="smb"></table></div>
+</div>
 
 <div class="sec">Services</div>
 <div class="us-svc" id="svc"></div>
@@ -1455,7 +1580,42 @@ function show(results) {
     esc(txt || "nothing to do") + "</div>";
 }
 
-async function refresh() { ST = await api("/api/usersync/state"); render(); }
+const SMB_LEVELS = [["none", "No access"], ["read", "Read only"],
+                    ["write", "Read & write"]];
+
+function renderSmb(d) {
+  $("#smbwrap").style.display = d.available && d.shares.length ? "" : "none";
+  if (!d.available || !d.shares.length) return;
+  let h = "<thead><tr><th>SMB login</th>";
+  for (const s of d.shares)
+    h += `<th class="svc">${esc(s.name)}<br><span class="us-path">${esc(s.path)}</span></th>`;
+  h += "<th></th></tr></thead><tbody>";
+  if (!d.users.length)
+    h += `<tr><td colspan="${d.shares.length + 2}">No SMB logins yet - tick ` +
+         `"SMB share" for a user above and sync.</td></tr>`;
+  for (const u of d.users) {
+    h += `<tr data-smbuser="${esc(u.name)}"><td><div class="us-user">${esc(u.name)}` +
+         (u.enabled ? "" : ' <span class="us-tag disabled">disabled</span>') + "</div></td>";
+    for (const s of d.shares) {
+      h += `<td class="cell"><select class="fi" data-share="${esc(s.name)}">`;
+      for (const [v, label] of SMB_LEVELS)
+        h += `<option value="${v}"${u.access[s.name] === v ? " selected" : ""}>${label}</option>`;
+      h += "</select></td>";
+    }
+    h += `<td><div class="us-actions"><button class="fb smbsave">Save</button></div></td></tr>`;
+  }
+  $("#smb").innerHTML = h + "</tbody>";
+}
+
+async function refreshSmb() {
+  try { renderSmb(await api("/api/usersync/smb")); }
+  catch (err) { $("#smbwrap").style.display = "none"; }
+}
+
+async function refresh() {
+  ST = await api("/api/usersync/state"); render();
+  await refreshSmb();
+}
 
 async function askAndSync(users) {
   const plans = await api("/api/usersync/plan", {users});
@@ -1493,6 +1653,18 @@ document.addEventListener("click", async e => {
       await refresh();
       await askAndSync([row.dataset.user]);
     } catch (err) { alert(err.message); }
+    return;
+  }
+  const srow = e.target.closest("tr[data-smbuser]");
+  if (e.target.classList.contains("smbsave") && srow) {
+    const access = {};
+    srow.querySelectorAll("select[data-share]").forEach(
+      i => access[i.dataset.share] = i.value);
+    e.target.disabled = true;
+    try {
+      await api("/api/usersync/smbaccess", {user: srow.dataset.smbuser, access});
+      await refreshSmb();
+    } catch (err) { alert(err.message); e.target.disabled = false; }
     return;
   }
   if (e.target.id === "syncall") { askAndSync(ST.users.map(u => u.name)); return; }
@@ -1536,6 +1708,20 @@ refresh().catch(e => $("#grid").innerHTML = "<tr><td>" + esc(e.message) + "</td>
 """
 
 
+def smb_access():
+    """Who may read or write which SMB share, for the access table. Empty when
+    Samba is not set up here, so the page simply leaves the section out."""
+    ok, why = adapter("samba").ready()
+    if not ok:
+        return {"available": False, "why": why, "shares": [], "users": []}
+    try:
+        d = _runner("smb.access", {}) or {}
+    except ApiError as e:
+        return {"available": False, "why": str(e), "shares": [], "users": []}
+    return {"available": True, "why": "", "shares": d.get("shares") or [],
+            "users": d.get("users") or []}
+
+
 # ---------------------------------------------------------------- routes
 def _json(h, obj, code=200):
     h.send_body(json.dumps(obj), code, "application/json")
@@ -1562,7 +1748,7 @@ def handle_get(h, path, qs):
     The caller has already checked the session; the admin role is checked here,
     per request, because this page provisions accounts across the whole stack.
     """
-    if path not in ("/usersync", "/api/usersync/state"):
+    if path not in ("/usersync", "/api/usersync/state", "/api/usersync/smb"):
         return False
     if not h.is_admin():
         if path.startswith("/api/"):
@@ -1578,6 +1764,10 @@ def handle_get(h, path, qs):
                             if nav else "")
         page = page.replace("__JS__", JS)
         h.send_body(page)
+        return True
+
+    if path == "/api/usersync/smb":
+        _json(h, smb_access())
         return True
 
     _json(h, state())
@@ -1672,6 +1862,19 @@ def handle_post(h, path):
                 ok, why = False, str(e)[:200]
         _audit(me, f"USERSYNC config {key} ({'ok' if ok else why})")
         _json(h, {"ok": True, "reachable": ok, "why": why})
+        return True
+
+    if path == "/api/usersync/smbaccess":
+        # The runner decides what is a real account and a real share; this
+        # only hands over what the admin picked, and who they are.
+        try:
+            _runner("smb.access.set", {"name": str(body.get("user") or ""),
+                                       "access": body.get("access") or {},
+                                       "actor": me})
+        except ApiError as e:
+            _json(h, {"error": str(e)}, 400)
+            return True
+        _json(h, {"ok": True})
         return True
 
     if path == "/api/usersync/settings":
