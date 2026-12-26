@@ -70,6 +70,21 @@ def run(cmd, timeout=15):
         return ""
 
 
+_PCT_CONFIG = {}
+
+
+def pct_config(cid):
+    """`pct config <cid>`, read once per detection run.
+
+    Detection, the storage walk and the collector's volume map all read the
+    same configs, and each `pct config` is about a second of perl start-up.
+    detect() clears this, so a long-lived importer never sees a stale one.
+    """
+    if cid not in _PCT_CONFIG:
+        _PCT_CONFIG[cid] = run(f"pct config {cid}", timeout=10)
+    return _PCT_CONFIG[cid]
+
+
 # ------------------------------------------------------------ portable knowledge
 #
 # One entry per application the dashboard knows how to speak to. Every field is
@@ -458,7 +473,7 @@ def _guest_ip(g):
     address was changed after creation.
     """
     if g["type"] == "lxc":
-        cfg = run(f"pct config {g['id']}", timeout=10)
+        cfg = pct_config(g["id"])
         m = re.search(r"ip=([0-9.]+)", cfg)
         if m:
             return m.group(1)
@@ -695,7 +710,7 @@ def _storage(guests):
     for g in guests:
         if g["type"] != "lxc":
             continue
-        for line in run(f"pct config {g['id']}", timeout=10).splitlines():
+        for line in pct_config(g["id"]).splitlines():
             if not re.match(r"^mp\d+:", line):
                 continue
             parts = line.split(":", 1)[1].strip().split(",")
@@ -1019,6 +1034,7 @@ def _decorate_services(services):
 
 def detect():
     """Build the whole site picture from the live host."""
+    _PCT_CONFIG.clear()
     guests = _guests()
     services = _detect_services(guests)
     tunnel = _tunnel(services, guests)
