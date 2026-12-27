@@ -20,6 +20,7 @@ import html
 import os
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, "/usr/local/lib/mdash")
 import mdash_site as site                                # noqa: E402
@@ -70,23 +71,6 @@ def guests():
 
 def lxc_ids():
     return [g["id"] for g in guests() if g["type"] == "lxc"]
-
-
-def guest_ip(g):
-    """Primary IPv4 of a guest, from its config or its QEMU guest agent."""
-    if g["type"] == "lxc":
-        m = re.search(r"ip=([0-9.]+)", run(f"pct config {g['id']}", timeout=10))
-        return m.group(1) if m else ""
-    out = run(f"qm guest cmd {g['id']} network-get-interfaces", timeout=10)
-    try:
-        for nic in json.loads(out or "[]"):
-            for a in nic.get("ip-addresses") or []:
-                ip = a.get("ip-address", "")
-                if a.get("ip-address-type") == "ipv4" and not ip.startswith("127."):
-                    return ip
-    except Exception:
-        pass
-    return ""
 
 
 def run(cmd, timeout=15):
@@ -284,19 +268,33 @@ def _dur(seconds):
     return ", ".join(p for p in parts if p) or "just started"
 
 
+def _ct_inside(cid):
+    """(uptime, [used MiB, total MiB]) as the container itself sees them.
+
+    One `pct exec` for both: each one is about a second of perl start-up.
+    """
+    out = run(f"pct exec {cid} -- sh -c 'uptime -p; free -m'", timeout=10).splitlines()
+    up = out[0].replace("up ", "") if out and out[0].startswith("up ") else ""
+    mem = next((l.split()[1:3] for l in out if l.startswith("Mem:")), [])
+    return up, mem[::-1]               # free prints total then used
+
+
 def ct_info():
     """Status of every guest, whatever it is and however many there are."""
+    gs = guests()
+    # Prefer the guest's own view; fall back to what the hypervisor reports so
+    # VMs (which we cannot pct exec into) still get real numbers. Containers
+    # are asked in parallel, so the wait is the slowest one, not the sum.
+    want = [g["id"] for g in gs if g["status"] == "running" and g["type"] == "lxc"]
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        inside = dict(zip(want, pool.map(_ct_inside, want)))
     rows = []
-    for g in guests():
+    for g in gs:
         running = g["status"] == "running"
         up = mem = "-"
         if running:
-            # Prefer the guest's own view; fall back to what the hypervisor reports
-            # so VMs (which we cannot pct exec into) still get real numbers.
-            if g["type"] == "lxc":
-                up = run(f"pct exec {g['id']} -- uptime -p", timeout=10).replace("up ", "")
-                m = run(f"pct exec {g['id']} -- free -m | awk '/^Mem:/{{print $3\" \"$2}}'",
-                        timeout=10).split()
+            if g["id"] in inside:
+                up, m = inside[g["id"]]
                 if len(m) == 2:
                     mem = f"{int(m[0])}/{int(m[1])} MiB"
             if up in ("", "-"):
@@ -541,7 +539,7 @@ def _ct_mounts():
     """host path -> list of (ct id, in-CT path, read-only) from the pct configs."""
     out = {}
     for cid in lxc_ids():
-        cfg = run(f"pct config {cid}", timeout=10)
+        cfg = site.pct_config(cid)
         for line in cfg.splitlines():
             if not re.match(r"^mp\d+:", line):
                 continue
@@ -875,7 +873,8 @@ def topology(h, cts, svcs, disks):
     for c in cts:
         running = c["status"] == "running"
         g = gmap.get(c["id"], {})
-        ip = guest_ip(g) if g else ""
+        # Detection already asked every guest for its address this run.
+        ip = site.ct_ip(c["id"]) if g else ""
         kind_label = "VM" if c.get("type") == "qemu" else "LXC"
         node(id=f"ct:{c['id']}", kind="ct", label=f"{c['id']} {c['name']}",
              sub=ip or kind_label, zone="compute",
