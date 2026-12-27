@@ -14,6 +14,7 @@ Set/change the password:
     /usr/local/bin/media-dashboard-passwd.py
 """
 import base64
+import gzip
 import hashlib
 import hmac
 import html
@@ -62,6 +63,7 @@ BIND = site.bind_addr(8085)
 DOC = "/var/www/dashboard/index.html"
 AUTH_FILE = "/etc/media-dashboard/auth.json"
 COOKIE = "mdsession"
+GZIP_TYPES = ("text/", "application/json", "application/javascript", "image/svg+xml")
 
 def qbit_base():
     return site.base_url("qBittorrent")
@@ -3524,9 +3526,19 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_body(self, body, code=200, ctype="text/html; charset=utf-8", extra=None):
         b = body.encode() if isinstance(body, str) else body
+        # Pages carry all their CSS and JS inline, so they are large and
+        # compress several times over. Images, fonts and downloads already
+        # are compressed, and a tiny body is not worth the header.
+        gz = (len(b) >= 1024 and ctype.startswith(GZIP_TYPES)
+              and "gzip" in (self.headers.get("Accept-Encoding") or "").lower())
+        if gz:
+            b = gzip.compress(b, 6)
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(b)))
+        if gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
         if not any(k.lower() == "cache-control" for k, _ in (extra or [])):
             self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
